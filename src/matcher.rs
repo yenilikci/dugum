@@ -2,12 +2,17 @@
 
 use std::rc::Rc;
 
+use crate::ast::Operator;
 use crate::engine::{Engine, Row};
 use crate::error::Result;
 use crate::eval::wrong_type;
-use crate::plan::{Pattern, RelationshipPattern};
+use crate::plan::{Expr, Pattern, RelationshipPattern};
 use crate::store::{Direction, Hop};
 use crate::value::{Node, Path, Relationship, Value};
+
+/// How many nodes are taken to share a value in an index that is not unique.
+// shortcut: a guess, count the values of an index once routes start at the wrong end
+const USUAL_MATCHES: u64 = 10;
 
 /// The order in which the parts of a pattern are looked up.
 #[derive(Debug)]
@@ -33,6 +38,16 @@ enum Go {
     Scan {
         node: usize,
         label: Option<u32>,
+    },
+    /// Finds the node in an index.
+    Seek {
+        node: usize,
+        label: u32,
+        property: u32,
+        /// The place in [`Pattern::tests`] of the comparison with the value.
+        test: usize,
+        /// Whether the value is on the left of the `=`.
+        value_first: bool,
     },
     /// Follows relationships from one end of `relationship` to the other.
     Expand {
@@ -204,16 +219,19 @@ impl Engine<'_> {
                     reached,
                     tests: Vec::new(),
                 });
-            } else if let Some(node) = (0..known.len())
-                .filter(|node| !known[*node])
-                .min_by_key(|node| starts[*node].0)
-            {
+            } else if known.contains(&false) {
+                let mut best: Option<(u64, usize, Go)> = None;
+                for node in (0..known.len()).filter(|node| !known[*node]) {
+                    let unknown = unknown_slots(pattern, &known, &open);
+                    let (cost, go) =
+                        self.start(pattern, node, &labels[node], starts[node], &unknown)?;
+                    if best.as_ref().is_none_or(|best| cost < best.0) {
+                        best = Some((cost, node, go));
+                    }
+                }
+                let Some((_, node, go)) = best else { break };
                 known[node] = true;
                 let reached = vec![(node, labels[node].clone())];
-                let go = Go::Scan {
-                    node,
-                    label: starts[node].1,
-                };
                 moves.push(Move {
                     go,
                     reached,
@@ -225,6 +243,83 @@ impl Engine<'_> {
         }
         let last_tests = place_tests(pattern, &mut moves);
         Ok(Some(Route { moves, last_tests }))
+    }
+
+    /// The best way to find a node on its own, and about how many nodes that gives.
+    /// `scan` is the number of nodes with its rarest label, and that label.
+    fn start(
+        &self,
+        pattern: &Pattern,
+        node: usize,
+        labels: &[u32],
+        scan: (u64, Option<u32>),
+        unknown: &[usize],
+    ) -> Result<(u64, Go)> {
+        let (count, label) = scan;
+        let mut best = (count, Go::Scan { node, label });
+        if self.graph.indexes.is_empty() {
+            return Ok(best);
+        }
+        let slot = pattern.nodes[node].slot;
+        for (test, (condition, _)) in pattern.tests.iter().enumerate() {
+            let Expr::Binary(Operator::Equal, a, b) = condition else {
+                continue;
+            };
+            for (value_first, property, value) in [(false, a, b), (true, b, a)] {
+                let Expr::Property(owner, name) = &**property else {
+                    continue;
+                };
+                if !matches!(**owner, Expr::Slot(s) if s == slot) || !is_known(value, unknown) {
+                    continue;
+                }
+                let name = self.graph.find_name(name)?;
+                for index in &self.graph.indexes {
+                    let cost = if index.unique { 1 } else { USUAL_MATCHES };
+                    if labels.contains(&index.label)
+                        && Some(index.property) == name
+                        && cost < best.0
+                    {
+                        let go = Go::Seek {
+                            node,
+                            label: index.label,
+                            property: index.property,
+                            test,
+                            value_first,
+                        };
+                        best = (cost, go);
+                    }
+                }
+            }
+        }
+        Ok(best)
+    }
+}
+
+/// The slots of a pattern that have no value yet.
+fn unknown_slots(pattern: &Pattern, known: &[bool], open: &[usize]) -> Vec<usize> {
+    let nodes = pattern
+        .nodes
+        .iter()
+        .zip(known)
+        .filter(|(_, known)| !**known);
+    let relationships = open.iter().map(|r| &pattern.relationships[*r]);
+    nodes
+        .map(|(node, _)| node.slot)
+        .chain(relationships.filter(|r| !r.bound).map(|r| r.slot))
+        .chain(pattern.paths.iter().filter_map(|path| path.slot))
+        .collect()
+}
+
+/// Whether a value can be computed without the slots in `unknown`. Says no to the kinds
+/// of expression that nobody looks up.
+fn is_known(value: &Expr, unknown: &[usize]) -> bool {
+    match value {
+        Expr::Constant(_) | Expr::Parameter(_) => true,
+        Expr::Slot(slot) => !unknown.contains(slot),
+        Expr::Property(of, _) | Expr::Negate(of) => is_known(of, unknown),
+        Expr::Index(a, b) | Expr::Binary(_, a, b) => is_known(a, unknown) && is_known(b, unknown),
+        Expr::List(items) | Expr::Call(_, items) => items.iter().all(|i| is_known(i, unknown)),
+        _ => false,
     }
 }
 
@@ -289,14 +384,27 @@ impl Search<'_, '_> {
         match &step.go {
             Go::Stay => self.arrive(at),
             Go::Scan { node, label } => {
-                let slot = self.pattern.nodes[*node].slot;
-                for id in self.engine.graph.scan(*label)? {
-                    self.row[slot] = Value::node(id?);
-                    if !self.arrive(at)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
+                let engine = self.engine;
+                self.visit(at, *node, engine.graph.scan(*label)?)
+            }
+            Go::Seek {
+                node,
+                label,
+                property,
+                test,
+                value_first,
+            } => {
+                let Expr::Binary(_, a, b) = &self.pattern.tests[*test].0 else {
+                    return Ok(true);
+                };
+                let value = if *value_first { a } else { b };
+                let engine = self.engine;
+                let ids = match engine.eval(value, &mut self.row) {
+                    Ok(value) => engine.graph.seek(*label, *property, &value)?,
+                    // Without an index this is an error only if there are nodes to test.
+                    Err(_) => engine.graph.scan(Some(*label))?,
+                };
+                self.visit(at, *node, ids)
             }
             Go::Expand {
                 relationship,
@@ -329,6 +437,22 @@ impl Search<'_, '_> {
                 types,
             } => self.go_to_ends(at, *relationship, types.as_deref()),
         }
+    }
+
+    fn visit(
+        &mut self,
+        at: usize,
+        node: usize,
+        ids: impl Iterator<Item = Result<u64>>,
+    ) -> Result<bool> {
+        let slot = self.pattern.nodes[node].slot;
+        for id in ids {
+            self.row[slot] = Value::node(id?);
+            if !self.arrive(at)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn node(&self, node: usize) -> u64 {

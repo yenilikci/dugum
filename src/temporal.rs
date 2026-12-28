@@ -275,7 +275,7 @@ impl LocalDateTime {
     }
 
     /// Nanoseconds since 1970 on a clock that is never changed.
-    fn total(self) -> i128 {
+    pub(crate) fn total(self) -> i128 {
         i128::from(self.date.days) * i128::from(DAY) + i128::from(self.time.nanoseconds)
     }
 
@@ -318,16 +318,21 @@ impl DateTime {
     }
 
     /// Nanoseconds since 1970 in UTC.
-    fn instant(&self) -> i128 {
+    pub(crate) fn instant(&self) -> i128 {
         self.local.total() - in_nanoseconds(self.offset)
+    }
+}
+
+impl Time {
+    pub(crate) fn instant(self) -> i128 {
+        i128::from(self.local.nanoseconds) - in_nanoseconds(self.offset)
     }
 }
 
 impl Ord for Time {
     fn cmp(&self, other: &Self) -> Ordering {
-        let instant = |t: &Self| i128::from(t.local.nanoseconds) - in_nanoseconds(t.offset);
-        instant(self)
-            .cmp(&instant(other))
+        self.instant()
+            .cmp(&other.instant())
             .then(self.offset.cmp(&other.offset))
     }
 }

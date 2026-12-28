@@ -1,19 +1,21 @@
 //! The graph in redb tables, seen from inside one transaction.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use redb::{
     ReadOnlyTable, ReadTransaction, ReadableTable, ReadableTableMetadata, Table, TableDefinition,
     TableHandle, WriteTransaction,
 };
 
-use crate::codec::{NodeRecord, Properties, RelationshipRecord};
-use crate::error::{Error, Result, storage};
+use crate::codec::{NodeRecord, Properties, RelationshipRecord, index_key};
+use crate::error::{Error, ErrorKind, Result, failed, storage};
 use crate::value::Value;
 
 /// The layout of the tables and of the records in them.
-const FORMAT: u64 = 1;
+const FORMAT: u64 = 2;
+/// The same without the tables of the property indexes.
+const FORMAT_WITHOUT_INDEXES: u64 = 1;
 
 type Meta = TableDefinition<'static, &'static str, u64>;
 type Names = TableDefinition<'static, u32, &'static str>;
@@ -23,6 +25,11 @@ type Records = TableDefinition<'static, u64, &'static [u8]>;
 type Ends = TableDefinition<'static, (u64, u32, u64), u64>;
 type Labels = TableDefinition<'static, (u32, u64), ()>;
 type Counts = TableDefinition<'static, u32, u64>;
+/// (label, property) to whether the values are unique.
+type Indexes = TableDefinition<'static, (u32, u32), bool>;
+type EntryKey = (u32, u32, &'static [u8], u64);
+/// (label, property, key of the value, node).
+type Entries = TableDefinition<'static, EntryKey, ()>;
 
 const META: Meta = TableDefinition::new("meta");
 /// Labels, types and property names share one list of names.
@@ -34,6 +41,8 @@ const OUTGOING: Ends = TableDefinition::new("outgoing");
 const INCOMING: Ends = TableDefinition::new("incoming");
 const LABELS: Labels = TableDefinition::new("labels");
 const LABEL_COUNTS: Counts = TableDefinition::new("label_counts");
+const INDEXES: Indexes = TableDefinition::new("indexes");
+const INDEX_ENTRIES: Entries = TableDefinition::new("index_entries");
 
 struct ReadTables {
     names: ReadOnlyTable<u32, &'static str>,
@@ -44,6 +53,7 @@ struct ReadTables {
     incoming: ReadOnlyTable<(u64, u32, u64), u64>,
     labels: ReadOnlyTable<(u32, u64), ()>,
     label_counts: ReadOnlyTable<u32, u64>,
+    index_entries: ReadOnlyTable<EntryKey, ()>,
 }
 
 struct WriteTables<'t> {
@@ -56,6 +66,8 @@ struct WriteTables<'t> {
     incoming: Table<'t, (u64, u32, u64), u64>,
     labels: Table<'t, (u32, u64), ()>,
     label_counts: Table<'t, u32, u64>,
+    indexes: Table<'t, (u32, u32), bool>,
+    index_entries: Table<'t, EntryKey, ()>,
 }
 
 enum Tables<'t> {
@@ -87,7 +99,21 @@ pub(crate) struct Graph<'t> {
     next_node: u64,
     next_relationship: u64,
     label_changes: HashMap<u32, i64>,
+    pub(crate) indexes: Vec<Index>,
+    /// Where a unique index has to be checked before the commit.
+    unchecked: BTreeSet<Place>,
 }
+
+/// Finds the nodes with a label by the value of a property.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Index {
+    pub(crate) label: u32,
+    pub(crate) property: u32,
+    pub(crate) unique: bool,
+}
+
+/// A label, a property and the key of a value.
+type Place = (u32, u32, Vec<u8>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Direction {
@@ -135,14 +161,18 @@ pub(crate) fn prepare(database: &redb::Database) -> Result<()> {
         }
         let meta = transaction.open_table(META).map_err(|_| Error::NotDugum)?;
         let found = meta.get("format").map_err(storage)?.map(|v| v.value());
-        return match found {
-            Some(FORMAT) => Ok(()),
-            Some(found) if found > FORMAT => Err(Error::NewerFormat {
-                found,
-                supported: FORMAT,
-            }),
-            _ => Err(Error::NotDugum),
-        };
+        match found {
+            Some(FORMAT) => return Ok(()),
+            // The missing tables are made below, as for a new file.
+            Some(FORMAT_WITHOUT_INDEXES) => {}
+            Some(found) if found > FORMAT => {
+                return Err(Error::NewerFormat {
+                    found,
+                    supported: FORMAT,
+                });
+            }
+            _ => return Err(Error::NotDugum),
+        }
     }
     drop(tables_of(&transaction)?);
     transaction
@@ -164,7 +194,27 @@ fn tables_of(transaction: &WriteTransaction) -> Result<WriteTables<'_>> {
         incoming: transaction.open_table(INCOMING).map_err(storage)?,
         labels: transaction.open_table(LABELS).map_err(storage)?,
         label_counts: transaction.open_table(LABEL_COUNTS).map_err(storage)?,
+        indexes: transaction.open_table(INDEXES).map_err(storage)?,
+        index_entries: transaction.open_table(INDEX_ENTRIES).map_err(storage)?,
     })
+}
+
+/// No key of a value starts with this byte.
+const LAST_KEY: &[u8] = &[u8::MAX];
+
+fn read_indexes(table: &impl ReadableTable<(u32, u32), bool>) -> Result<Vec<Index>> {
+    let entries = table.iter().map_err(storage)?;
+    entries
+        .map(|entry| {
+            let (key, unique) = entry.map_err(storage)?;
+            let (label, property) = key.value();
+            Ok(Index {
+                label,
+                property,
+                unique: unique.value(),
+            })
+        })
+        .collect()
 }
 
 impl<'t> Graph<'t> {
@@ -178,8 +228,10 @@ impl<'t> Graph<'t> {
             incoming: transaction.open_table(INCOMING).map_err(storage)?,
             labels: transaction.open_table(LABELS).map_err(storage)?,
             label_counts: transaction.open_table(LABEL_COUNTS).map_err(storage)?,
+            index_entries: transaction.open_table(INDEX_ENTRIES).map_err(storage)?,
         };
-        Ok(Self::new(Tables::Read(Box::new(tables)), 0, 0))
+        let indexes = read_indexes(&transaction.open_table(INDEXES).map_err(storage)?)?;
+        Ok(Self::new(Tables::Read(Box::new(tables)), 0, 0, indexes))
     }
 
     pub(crate) fn write(transaction: &'t WriteTransaction) -> Result<Self> {
@@ -192,14 +244,21 @@ impl<'t> Graph<'t> {
                 .map_or(0, |v| v.value()))
         };
         let (node, relationship) = (next("next_node")?, next("next_relationship")?);
+        let indexes = read_indexes(&tables.indexes)?;
         Ok(Self::new(
             Tables::Write(Box::new(tables)),
             node,
             relationship,
+            indexes,
         ))
     }
 
-    fn new(tables: Tables<'t>, next_node: u64, next_relationship: u64) -> Self {
+    fn new(
+        tables: Tables<'t>,
+        next_node: u64,
+        next_relationship: u64,
+        indexes: Vec<Index>,
+    ) -> Self {
         Self {
             tables,
             name_ids: RefCell::default(),
@@ -207,11 +266,17 @@ impl<'t> Graph<'t> {
             next_node,
             next_relationship,
             label_changes: HashMap::new(),
+            indexes,
+            unchecked: BTreeSet::new(),
         }
     }
 
-    /// Stores what was kept in memory. Call it once, before the commit.
+    /// Checks the unique values and stores what was kept in memory. Call it once, before
+    /// the commit.
     pub(crate) fn finish(mut self) -> Result<()> {
+        for (label, property, key) in &self.unchecked {
+            self.check_unique(*label, *property, key, key)?;
+        }
         let (node, relationship) = (self.next_node, self.next_relationship);
         let changes = std::mem::take(&mut self.label_changes);
         let tables = self.writable()?;
@@ -433,6 +498,10 @@ impl<'t> Graph<'t> {
         old_labels: &[u32],
     ) -> Result<()> {
         let bytes = record.to_bytes()?;
+        if !self.indexes.is_empty() {
+            let old = self.node(id)?;
+            self.move_in_indexes(id, old.as_ref(), Some(record))?;
+        }
         let tables = self.writable()?;
         tables.nodes.insert(id, bytes.as_slice()).map_err(storage)?;
         for label in record.labels.iter().filter(|l| !old_labels.contains(l)) {
@@ -455,6 +524,7 @@ impl<'t> Graph<'t> {
         let Some(record) = self.node(id)? else {
             return Ok(());
         };
+        self.move_in_indexes(id, Some(&record), None)?;
         let tables = self.writable()?;
         tables.nodes.remove(id).map_err(storage)?;
         for label in &record.labels {
@@ -510,13 +580,160 @@ impl<'t> Graph<'t> {
         Ok(())
     }
 
+    /// Where the indexes list a node.
+    fn places(&self, record: &NodeRecord) -> BTreeSet<Place> {
+        let mut places = BTreeSet::new();
+        for index in &self.indexes {
+            if record.labels.contains(&index.label)
+                && let Some((_, value)) = record.properties.iter().find(|p| p.0 == index.property)
+                && let Some(key) = index_key(value)
+            {
+                places.insert((index.label, index.property, key));
+            }
+        }
+        places
+    }
+
+    fn move_in_indexes(
+        &mut self,
+        id: u64,
+        old: Option<&NodeRecord>,
+        new: Option<&NodeRecord>,
+    ) -> Result<()> {
+        let old = old.map(|old| self.places(old)).unwrap_or_default();
+        let new = new.map(|new| self.places(new)).unwrap_or_default();
+        let entries = &mut self.writable()?.index_entries;
+        for (label, property, key) in old.difference(&new) {
+            entries
+                .remove((*label, *property, key.as_slice(), id))
+                .map_err(storage)?;
+        }
+        for (label, property, key) in new.difference(&old) {
+            entries
+                .insert((*label, *property, key.as_slice(), id), ())
+                .map_err(storage)?;
+        }
+        let unique = new.into_iter().filter(|(label, property, _)| {
+            self.indexes
+                .iter()
+                .any(|i| i.unique && i.label == *label && i.property == *property)
+        });
+        self.unchecked.extend(unique);
+        Ok(())
+    }
+
+    fn value(&self, node: u64, property: u32) -> Result<Option<Value>> {
+        on!(self, nodes => nodes
+            .get(node)
+            .map_err(storage)?
+            .map_or(Ok(None), |bytes| NodeRecord::property(bytes.value(), property)))
+    }
+
+    /// The nodes that can have this value, in the order of their ids. The caller compares
+    /// the values, as different ones can share a key.
+    pub(crate) fn seek(
+        &self,
+        label: u32,
+        property: u32,
+        value: &Value,
+    ) -> Result<Box<dyn Iterator<Item = Result<u64>> + '_>> {
+        let Some(key) = index_key(value) else {
+            return Ok(Box::new(std::iter::empty()));
+        };
+        let range = (label, property, &key[..], 0)..=(label, property, &key[..], u64::MAX);
+        let entries = on!(self, index_entries => index_entries.range(range).map_err(storage)?);
+        Ok(Box::new(
+            entries.map(|entry| Ok(entry.map_err(storage)?.0.value().3)),
+        ))
+    }
+
+    /// Fails if two nodes have the same value, among the keys from `first` to `last`.
+    fn check_unique(&self, label: u32, property: u32, first: &[u8], last: &[u8]) -> Result<()> {
+        let range = (label, property, first, 0)..=(label, property, last, u64::MAX);
+        let mut key = Vec::new();
+        let mut values: Vec<Value> = Vec::new();
+        for entry in on!(self, index_entries => index_entries.range(range).map_err(storage)?) {
+            let entry = entry.map_err(storage)?.0;
+            let (_, _, next, id) = entry.value();
+            if next != key {
+                key = next.to_vec();
+                values.clear();
+            }
+            let value = self.value(id, property)?;
+            let Some(value) = value else {
+                return Err(Error::Damaged(format!("an index lists node {id} wrongly")));
+            };
+            if values.iter().any(|v| v.equals(&value) == Some(true)) {
+                let (label, property) = (self.name(label)?, self.name(property)?);
+                let message = format!("more than one `{label}` has the `{property}` {value}");
+                let kind = ErrorKind::ConstraintVerificationFailed;
+                return Err(failed(kind, "ConstraintValidationFailed", message));
+            }
+            values.push(value);
+        }
+        Ok(())
+    }
+
+    /// Makes an index that is not there yet, with the nodes that already exist.
+    pub(crate) fn create_index(&mut self, index: Index) -> Result<()> {
+        let Index {
+            label,
+            property,
+            unique,
+        } = index;
+        self.writable()?
+            .indexes
+            .insert((label, property), unique)
+            .map_err(storage)?;
+        self.indexes.push(index);
+        let ids: Vec<u64> = self.scan(Some(label))?.collect::<Result<_>>()?;
+        for id in ids {
+            let value = self.value(id, property)?;
+            if let Some(key) = value.as_ref().and_then(index_key) {
+                self.writable()?
+                    .index_entries
+                    .insert((label, property, key.as_slice(), id), ())
+                    .map_err(storage)?;
+            }
+        }
+        if unique {
+            self.check_unique(label, property, &[], LAST_KEY)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn drop_index(&mut self, index: Index) -> Result<()> {
+        let Index {
+            label, property, ..
+        } = index;
+        self.indexes.retain(|other| *other != index);
+        let tables = self.writable()?;
+        tables.indexes.remove((label, property)).map_err(storage)?;
+        let range = (label, property, &[][..], 0)..=(label, property, LAST_KEY, u64::MAX);
+        tables
+            .index_entries
+            .retain_in(range, |_, ()| false)
+            .map_err(storage)
+    }
+
     /// Compares the tables with each other and describes every contradiction.
     pub(crate) fn contradictions(&self) -> Result<Vec<String>> {
         let mut found = Vec::new();
         let mut counts: HashMap<u32, u64> = HashMap::new();
+        let mut entries = 0;
         for id in self.scan(None)? {
             let id = id?;
             let Some(node) = self.node(id)? else { continue };
+            for (label, property, key) in self.places(&node) {
+                entries += 1;
+                let entry = (label, property, key.as_slice(), id);
+                if on!(self, index_entries => index_entries.get(entry).map_err(storage)?.is_none())
+                {
+                    found.push(format!(
+                        "node {id} is missing from the index of property {property}"
+                    ));
+                }
+            }
             for label in node.labels {
                 *counts.entry(label).or_default() += 1;
                 self.name(label)?;
@@ -535,6 +752,16 @@ impl<'t> Graph<'t> {
         let indexed = on!(self, labels => labels.len().map_err(storage)?);
         if indexed != counts.values().sum::<u64>() {
             found.push("the label index has nodes without that label".into());
+        }
+        if on!(self, index_entries => index_entries.len().map_err(storage)?) == entries {
+            for index in self.indexes.iter().filter(|index| index.unique) {
+                match self.check_unique(index.label, index.property, &[], LAST_KEY) {
+                    Err(Error::Query(error)) => found.push(error.message),
+                    other => other?,
+                }
+            }
+        } else {
+            found.push("a property index has nodes that do not belong there".into());
         }
         let ids = on!(self, relationships => relationships.range(0..).map_err(storage)?);
         let mut relationships = 0;

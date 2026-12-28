@@ -1,8 +1,8 @@
 use std::mem;
 
 use crate::ast::{
-    At, Call, Change, Clause, Expr, Item, Node, Operator, Path, Projection, Quantifier, Query,
-    Relationship,
+    At, Call, Change, Clause, Expr, IndexChange, Item, Node, Operator, Path, Projection,
+    Quantifier, Query, Relationship, Statement,
 };
 use crate::error::{Result, locate, rejected};
 use crate::lexer::{Spot, Token, too_large};
@@ -25,7 +25,7 @@ const MOST_READS: usize = 1000;
 const DEEPEST_VALUE: usize = 250;
 
 /// Reads the tokens that `lexer::tokens` found in `text`.
-pub(crate) fn parse(text: &str, spots: Vec<Spot>) -> Result<Query> {
+pub(crate) fn parse(text: &str, spots: Vec<Spot>) -> Result<Statement> {
     let mut parser = Parser {
         text,
         spots,
@@ -37,14 +37,14 @@ pub(crate) fn parse(text: &str, spots: Vec<Spot>) -> Result<Query> {
         reads: 0,
         value_depth: 0,
     };
-    let query = parser.query().and_then(|query| {
+    let statement = parser.statement().and_then(|statement| {
         parser.symbol(";");
         match parser.peek() {
-            Token::End => Ok(query),
+            Token::End => Ok(statement),
             _ => Err(parser.unexpected("the end of the query")),
         }
     });
-    query.map_err(|error| {
+    statement.map_err(|error| {
         let offset = parser.spots[parser.at].start;
         locate(error, text, offset)
     })
@@ -154,6 +154,50 @@ impl Parser<'_> {
             items.push(item(self)?);
         }
         Ok(items)
+    }
+
+    /// The commands for indexes are those of Neo4j without names: openCypher has none.
+    fn statement(&mut self) -> Result<Statement> {
+        if self.words("SHOW INDEXES") {
+            return Ok(Statement::ShowIndexes);
+        }
+        let create = self.is_word(0, "CREATE");
+        let unique = self.is_word(1, "CONSTRAINT");
+        // `CREATE index = (a)` names a path.
+        if !(create || self.is_word(0, "DROP"))
+            || !(unique || self.is_word(1, "INDEX"))
+            || self.is_symbol(2, "=")
+        {
+            return self.query().map(Statement::Query);
+        }
+        self.advance();
+        self.advance();
+        let lenient = self.words(if create { "IF NOT EXISTS" } else { "IF EXISTS" });
+        self.expect_words("FOR")?;
+        self.expect("(")?;
+        let node = self.name("a variable")?;
+        self.expect(":")?;
+        let label = self.name("a label")?;
+        self.expect(")")?;
+        self.expect_words(if unique { "REQUIRE" } else { "ON" })?;
+        self.expect("(")?;
+        if !matches!(self.peek(), Token::Word(name) | Token::Quoted(name) if *name == node) {
+            return Err(self.unexpected(&format!("`{node}`")));
+        }
+        self.advance();
+        self.expect(".")?;
+        let property = self.name("a property")?;
+        self.expect(")")?;
+        if unique {
+            self.expect_words("IS UNIQUE")?;
+        }
+        Ok(Statement::ChangeIndex(IndexChange {
+            create,
+            unique,
+            lenient,
+            label,
+            property,
+        }))
     }
 
     // Clauses

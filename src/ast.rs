@@ -4,6 +4,24 @@ use crate::store::Direction;
 use crate::value::Value;
 
 #[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Statement {
+    Query(Query),
+    ChangeIndex(IndexChange),
+    ShowIndexes,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct IndexChange {
+    /// Creates the index, or drops it.
+    pub(crate) create: bool,
+    pub(crate) unique: bool,
+    /// Whether it is fine if there is nothing to do.
+    pub(crate) lenient: bool,
+    pub(crate) label: String,
+    pub(crate) property: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Query {
     pub(crate) parts: Vec<Vec<Clause>>,
     /// Whether duplicates stay in the union of the parts.

@@ -54,9 +54,23 @@ for row in &answer.rows {
 
 Pass values from outside as parameters, never as part of the text. `Database::add_procedure` lets queries `CALL` your own Rust code.
 
+## Indexes
+
+Without an index, `MATCH (p:Person {id: 7})` reads every `Person`. With one, it goes straight to the right nodes:
+
+```cypher
+CREATE INDEX FOR (p:Person) ON (p.name);
+CREATE CONSTRAINT IF NOT EXISTS FOR (p:Person) REQUIRE (p.id) IS UNIQUE;
+SHOW INDEXES;
+DROP INDEX IF EXISTS FOR (p:Person) ON (p.name);
+```
+
+A constraint is an index that also refuses a second node with the same value. It is checked at the end of each query. openCypher has no commands for indexes; these are the ones of Neo4j, without names.
+
 ## Limits
 
-- Properties have no index. A search starts from a label, so `MATCH (p:Person {id: 7})` reads every `Person`.
+- An index helps with `=` and `{id: 7}` only. `<`, `IN`, `STARTS WITH` and `ORDER BY` read every node with the label.
+- Relationships have no property index.
 - One process can have the file open at a time. In it, any number of threads can read while one writes.
 - The result of a query is kept in memory as a whole.
 - `reduce` and regular expressions (`=~`) are missing; the TCK does not cover them.

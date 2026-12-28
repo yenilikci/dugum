@@ -97,6 +97,91 @@ impl RelationshipRecord {
     }
 }
 
+/// Longer index keys are cut, and a hash stands for the rest.
+const LONGEST_KEY: usize = 64;
+
+/// The bytes under which an index lists a value, or `None` if it equals nothing. Equal
+/// values have equal keys. Different ones can share a key, so readers compare the values.
+///
+/// Numbers, strings and most times sort like their keys, up to the length above, so a
+/// search for a range would not need another format.
+pub(crate) fn index_key(value: &Value) -> Option<Vec<u8>> {
+    let mut key = Vec::new();
+    put_key(&mut key, value)?;
+    if key.len() > LONGEST_KEY {
+        // FNV-1a, as the hash must never change.
+        let hash = key.iter().fold(0xcbf2_9ce4_8422_2325, |hash: u64, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        key.truncate(LONGEST_KEY);
+        key.extend_from_slice(&hash.to_be_bytes());
+    }
+    Some(key)
+}
+
+fn put_key(key: &mut Vec<u8>, value: &Value) -> Option<()> {
+    match value {
+        Value::Boolean(b) => key.extend([TRUE, u8::from(*b)]),
+        Value::Integer(i) => put_number_key(key, *i),
+        Value::Float(x) if x.is_nan() => return None,
+        Value::Float(x) => put_float_key(key, *x, 0),
+        Value::String(s) => {
+            key.push(STRING);
+            key.extend_from_slice(s.as_bytes());
+        }
+        Value::Date(date) => put_time_key(key, DATE, date.days_since_epoch().into()),
+        Value::LocalTime(time) => {
+            put_time_key(key, LOCAL_TIME, time.nanoseconds_since_midnight().into());
+        }
+        Value::Time(time) => put_time_key(key, TIME, time.instant()),
+        Value::LocalDateTime(both) => put_time_key(key, LOCAL_DATE_TIME, both.total()),
+        Value::DateTime(all) => put_time_key(key, DATE_TIME, all.instant()),
+        Value::Duration(d) => {
+            for part in [d.months(), d.days(), d.seconds(), d.nanoseconds()] {
+                put_time_key(key, DURATION, part.into());
+            }
+        }
+        Value::List(items) => {
+            key.push(LIST);
+            for item in items {
+                put_key(key, item)?;
+            }
+        }
+        Value::Null | Value::Map(_) | Value::Node(_) | Value::Relationship(_) | Value::Path(_) => {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// An integer has the key of the nearest float, and then its distance from that.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "the rounding is made good by the distance, and the float has no fraction"
+)]
+fn put_number_key(key: &mut Vec<u8>, number: i64) {
+    let float = number as f64;
+    // Floats of this size are at most 1024 apart.
+    let distance = i128::from(number) - float as i128;
+    put_float_key(key, float, i16::try_from(distance).unwrap_or_default());
+}
+
+fn put_float_key(key: &mut Vec<u8>, float: f64, distance: i16) {
+    // The sum turns -0.0 into 0.0, which it is equal to.
+    let bits = (float + 0.0).to_bits();
+    let sign = 1 << 63;
+    let sorted = if bits & sign == 0 { bits | sign } else { !bits };
+    key.push(FLOAT);
+    key.extend_from_slice(&sorted.to_be_bytes());
+    key.extend_from_slice(&(distance.cast_unsigned() ^ (1 << 15)).to_be_bytes());
+}
+
+fn put_time_key(key: &mut Vec<u8>, tag: u8, number: i128) {
+    key.push(tag);
+    key.extend_from_slice(&(number.cast_unsigned() ^ (1 << 127)).to_be_bytes());
+}
+
 fn put_number(out: &mut Vec<u8>, mut number: u64) {
     while number >= 0x80 {
         out.push(number.to_le_bytes()[0] | 0x80);
@@ -396,6 +481,87 @@ mod tests {
             assert_eq!(NodeRecord::property(&bytes, name).unwrap(), Some(value));
         }
         assert_eq!(NodeRecord::property(&bytes, 4).unwrap(), None);
+    }
+
+    #[test]
+    fn index_keys_are_equal_and_sorted_like_the_values() {
+        let long = "x".repeat(LONGEST_KEY);
+        let text = |s: &str| Value::from(s);
+        let time = |s: &str| Value::Time(s.parse().unwrap());
+        let date_time = |s: &str| Value::DateTime(s.parse().unwrap());
+        // Each group in ascending order.
+        let groups = [
+            vec![
+                Value::Float(f64::NEG_INFINITY),
+                Value::Integer(i64::MIN),
+                Value::Integer(i64::MIN + 1),
+                Value::Integer(-2),
+                Value::Float(-1.5),
+                Value::Float(-0.0),
+                Value::Integer(0),
+                Value::Float(5e-324),
+                Value::Integer(1),
+                Value::Float(1.0),
+                Value::Integer((1 << 53) + 1),
+                Value::Integer((1 << 53) + 2),
+                Value::Integer(i64::MAX - 1),
+                Value::Integer(i64::MAX),
+                Value::Float(9_223_372_036_854_775_808.0),
+                Value::Float(f64::INFINITY),
+            ],
+            vec![
+                text(""),
+                text("a"),
+                text("ab"),
+                text("b"),
+                text(&long),
+                text("ş"),
+            ],
+            vec![time("12:00+02:00"), time("10:30Z"), time("09:00-03:00")],
+            vec![
+                date_time("-0001-01-01T00:00Z"),
+                date_time("2020-01-01T02:00+02:00"),
+                date_time("2020-01-01T00:00Z"),
+                date_time("2020-01-01T00:00:01Z"),
+            ],
+        ];
+        for group in &groups {
+            for pair in group.windows(2) {
+                let [a, b] = [&pair[0], &pair[1]].map(|v| index_key(v).unwrap());
+                assert!(a <= b, "{} and {}", pair[0], pair[1]);
+            }
+        }
+        let all: Vec<Value> = groups
+            .into_iter()
+            .flatten()
+            .chain([
+                text(&format!("{long}y")),
+                text(&format!("{long}z")),
+                Value::Boolean(true),
+                Value::Date("1970-01-02".parse().unwrap()),
+                Value::LocalTime("00:00".parse().unwrap()),
+                Value::LocalDateTime("1970-01-02T00:00".parse().unwrap()),
+                Value::Duration("P1M".parse().unwrap()),
+                Value::Duration("P30D".parse().unwrap()),
+                Value::List(vec![]),
+                Value::List(vec![1.into(), 2.0.into()]),
+                Value::List(vec![1.0.into(), 2.into()]),
+            ])
+            .collect();
+        for a in &all {
+            for b in &all {
+                let same_key = index_key(a) == index_key(b);
+                if a.equals(b) == Some(true) {
+                    assert!(same_key, "{a} = {b}");
+                } else if !matches!(a, Value::Time(_) | Value::DateTime(_)) {
+                    assert!(!same_key, "{a} <> {b}");
+                }
+            }
+        }
+        let nan = Value::Float(f64::NAN);
+        for nothing in [Value::Null, nan.clone(), Value::List(vec![1.into(), nan])] {
+            assert_eq!(index_key(&nothing), None, "{nothing}");
+        }
     }
 
     #[test]

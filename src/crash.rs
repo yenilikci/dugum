@@ -14,7 +14,7 @@ use redb::{BackendError, Builder, ReadableDatabase, StorageBackend};
 
 use crate::codec::{NodeRecord, RelationshipRecord};
 use crate::error::{Result, storage};
-use crate::store::{Direction, Graph, prepare};
+use crate::store::{Direction, Graph, Index, prepare};
 use crate::value::Value;
 
 const SECTOR: usize = 512;
@@ -176,7 +176,11 @@ fn open(disk: &Disk) -> Result<redb::Database> {
 }
 
 /// Everything in the graph, to compare two graphs.
-type Contents = (Vec<(u64, NodeRecord)>, Vec<(u64, RelationshipRecord)>);
+type Contents = (
+    Vec<(u64, NodeRecord)>,
+    Vec<(u64, RelationshipRecord)>,
+    Vec<Index>,
+);
 
 fn contents(database: &redb::Database) -> Contents {
     let transaction = database.begin_read().unwrap();
@@ -192,7 +196,7 @@ fn contents(database: &redb::Database) -> Contents {
             relationships.push((hop.relationship, record));
         }
     }
-    (nodes, relationships)
+    (nodes, relationships, graph.indexes)
 }
 
 /// One transaction that creates, changes and deletes. The seed decides everything.
@@ -203,6 +207,13 @@ fn change(database: &redb::Database, seed: u64) -> Result<()> {
     let labels = [graph.make_name("Person")?, graph.make_name("City")?];
     let kind = graph.make_name(["KNOWS", "LIVES_IN"][random.below(2)])?;
     let name = graph.make_name("name")?;
+    if seed == 1 {
+        graph.create_index(Index {
+            label: labels[0],
+            property: name,
+            unique: false,
+        })?;
+    }
     let mut nodes: Vec<u64> = graph.scan(None)?.collect::<Result<_>>()?;
     for _ in 0..=random.below(4) {
         let text = "x".repeat(random.below(900));

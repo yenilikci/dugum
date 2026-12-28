@@ -8,13 +8,14 @@ use std::thread;
 
 use redb::ReadableDatabase;
 
+use crate::ast::{IndexChange, Statement};
 use crate::engine::Engine;
-use crate::error::{Error, ErrorKind, QueryError, Result, storage};
+use crate::error::{Error, ErrorKind, QueryError, Result, failed, storage};
 use crate::lexer::{Spot, tokens};
 use crate::parser::parse;
 use crate::plan::{Procedures, plan};
 use crate::procedure::Procedure;
-use crate::store::{Graph, prepare};
+use crate::store::{Graph, Index, prepare};
 use crate::value::Value;
 
 /// Queries with at most this many tokens cannot be nested deep enough to need much of
@@ -134,7 +135,12 @@ impl Database {
         tokens: Vec<Spot>,
         parameters: &Parameters,
     ) -> Result<Answer> {
-        let plan = plan(&parse(query, tokens)?, query, &self.procedures)?;
+        let parsed = match parse(query, tokens)? {
+            Statement::Query(parsed) => parsed,
+            Statement::ChangeIndex(change) => return self.change_index(&change),
+            Statement::ShowIndexes => return self.show_indexes(),
+        };
+        let plan = plan(&parsed, query, &self.procedures)?;
         if let Some(name) = plan
             .parameters
             .iter()
@@ -160,6 +166,69 @@ impl Database {
         Ok(Answer {
             columns: plan.columns,
             rows,
+        })
+    }
+
+    fn change_index(&self, change: &IndexChange) -> Result<Answer> {
+        let IndexChange {
+            label, property, ..
+        } = change;
+        let transaction = self.inner.begin_write().map_err(storage)?;
+        let mut graph = Graph::write(&transaction)?;
+        let wanted = Index {
+            label: graph.make_name(label)?,
+            property: graph.make_name(property)?,
+            unique: change.unique,
+        };
+        let found = graph
+            .indexes
+            .iter()
+            .copied()
+            .find(|i| (i.label, i.property) == (wanted.label, wanted.property));
+        let problem = |code, message: &str| {
+            let message = format!("{message} for `{property}` of `{label}`");
+            Err(failed(ErrorKind::Semantic, code, message))
+        };
+        let exists = "IndexAlreadyExists";
+        let missing = "IndexNotFound";
+        match (found, change.create) {
+            (None, true) => graph.create_index(wanted)?,
+            (Some(found), false) if found == wanted => graph.drop_index(found)?,
+            (None, false) if change.lenient => return Ok(Answer::default()),
+            (None, false) => return problem(missing, "there is no index"),
+            // A constraint does all that an index does.
+            (Some(found), true) if change.lenient && (found.unique || !wanted.unique) => {
+                return Ok(Answer::default());
+            }
+            (Some(Index { unique: true, .. }), true) => {
+                return problem(exists, "there is already a constraint");
+            }
+            (Some(_), true) => return problem(exists, "there is already an index"),
+            (Some(Index { unique: true, .. }), false) => {
+                return problem(missing, "use DROP CONSTRAINT, as there is a constraint");
+            }
+            (Some(_), false) => {
+                return problem(missing, "use DROP INDEX, as there is only an index");
+            }
+        }
+        graph.finish()?;
+        transaction.commit().map_err(storage)?;
+        Ok(Answer::default())
+    }
+
+    fn show_indexes(&self) -> Result<Answer> {
+        let transaction = self.inner.begin_read().map_err(storage)?;
+        let graph = Graph::read(&transaction)?;
+        let rows = graph.indexes.iter().map(|index| {
+            Ok(vec![
+                graph.name(index.label)?.into(),
+                graph.name(index.property)?.into(),
+                index.unique.into(),
+            ])
+        });
+        Ok(Answer {
+            columns: ["label", "property", "unique"].map(String::from).into(),
+            rows: rows.collect::<Result<_>>()?,
         })
     }
 

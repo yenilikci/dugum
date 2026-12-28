@@ -135,7 +135,7 @@ fn only_databases_that_nobody_else_has_open_are_opened() {
             error,
             Error::NewerFormat {
                 found: 99,
-                supported: 1
+                supported: 2
             }
         ),
         "{error}"
@@ -153,6 +153,7 @@ fn a_damaged_file_gives_errors_but_never_a_panic() {
     database
         .run("UNWIND range(1, 300) AS i CREATE (:A {i: i, s: 'text'})-[:R]->(:B)")
         .unwrap();
+    database.run("CREATE INDEX FOR (a:A) ON (a.i)").unwrap();
     drop(database);
     let healthy = fs::read(&path).unwrap();
     let copy = folder.0.join("copy.db");
@@ -167,6 +168,7 @@ fn a_damaged_file_gives_errors_but_never_a_panic() {
         let result = std::panic::catch_unwind(|| {
             if let Ok(mut database) = Database::open(&copy) {
                 let _ = database.run("MATCH (a)-[r]->(b) RETURN a, r, b");
+                let _ = database.run("UNWIND range(1, 300) AS i MATCH (a:A {i: i}) RETURN a");
                 let _ = database.check();
             }
         });
@@ -198,6 +200,221 @@ fn a_query_that_fails_changes_nothing() {
         );
         assert_eq!(found, Value::List(vec![0.into(), 1.into()]), "{query}");
     }
+}
+
+#[test]
+fn a_file_from_before_the_indexes_is_opened() {
+    let folder = Folder::new();
+    let path = folder.0.join("graph.db");
+    let database = Database::open(&path).unwrap();
+    database.run("CREATE (:N {i: 1})").unwrap();
+    drop(database);
+    let old = redb::Database::open(&path).unwrap();
+    let transaction = old.begin_write().unwrap();
+    let indexes = redb::TableDefinition::<(u32, u32), bool>::new("indexes");
+    let entries = redb::TableDefinition::<(u32, u32, &[u8], u64), ()>::new("index_entries");
+    let meta = redb::TableDefinition::<&str, u64>::new("meta");
+    assert!(transaction.delete_table(indexes).unwrap());
+    assert!(transaction.delete_table(entries).unwrap());
+    transaction
+        .open_table(meta)
+        .unwrap()
+        .insert("format", 1)
+        .unwrap();
+    transaction.commit().unwrap();
+    drop(old);
+
+    let mut database = Database::open(&path).unwrap();
+    database.run("CREATE INDEX FOR (n:N) ON (n.i)").unwrap();
+    assert_eq!(
+        ask(&database, "MATCH (n:N {i: 1}) RETURN count(n)"),
+        1.into()
+    );
+    assert_eq!(database.check().unwrap(), [""; 0]);
+}
+
+#[test]
+fn indexes_are_created_shown_and_dropped() {
+    let database = Database::in_memory().unwrap();
+    let on = "FOR (n:N) ON (n.i)";
+    let unique = "FOR (n:N) REQUIRE (n.i) IS UNIQUE";
+    let run = |query: String| database.run(&query).unwrap();
+    let refused = |query: String| refusal(&database, &query);
+    let exists = (ErrorKind::Semantic, "IndexAlreadyExists");
+    let missing = (ErrorKind::Semantic, "IndexNotFound");
+
+    assert_eq!(refused(format!("DROP INDEX {on}")), missing);
+    run(format!("DROP INDEX IF EXISTS {on}"));
+    assert_eq!(run("SHOW INDEXES".into()).rows.len(), 0);
+    run(format!("CREATE INDEX {on};"));
+    run(format!("create index if not exists {on}"));
+    assert_eq!(refused(format!("CREATE INDEX {on}")), exists);
+    // It would be wrong to say nothing, as the values would not be unique.
+    let create = format!("CREATE CONSTRAINT IF NOT EXISTS {unique}");
+    assert_eq!(refused(create.clone()), exists);
+    let drop = format!("DROP CONSTRAINT IF EXISTS {unique}");
+    assert_eq!(refused(drop.clone()), missing);
+    run(format!("DROP INDEX {on}"));
+    run(create.clone());
+    run(create);
+    run(format!("CREATE INDEX IF NOT EXISTS {on}"));
+    assert_eq!(refused(format!("DROP INDEX {on}")), missing);
+    let shown = run("SHOW INDEXES".into());
+    assert_eq!(shown.columns, ["label", "property", "unique"]);
+    assert_eq!(shown.rows, [["N".into(), "i".into(), Value::from(true)]]);
+    run(drop);
+    assert_eq!(run("SHOW INDEXES".into()).rows.len(), 0);
+
+    let syntax = (ErrorKind::Syntax, "UnexpectedSyntax");
+    for query in [
+        "CREATE INDEX name FOR (n:N) ON (n.i)",
+        "CREATE INDEX FOR (n:N) ON (m.i)",
+        "CREATE INDEX FOR (n) ON (n.i)",
+        "CREATE INDEX FOR (n:N) ON (n.i) RETURN 1",
+        "CREATE CONSTRAINT FOR (n:N) REQUIRE (n.i)",
+        "DROP INDEX",
+    ] {
+        assert_eq!(refusal(&database, query), syntax, "{query}");
+    }
+    run("CREATE index = (:N {i: 1}) RETURN index".into());
+}
+
+#[test]
+fn unique_values_stay_unique() {
+    let mut database = Database::in_memory().unwrap();
+    let broken = (
+        ErrorKind::ConstraintVerificationFailed,
+        "ConstraintValidationFailed",
+    );
+    let constraint = "CREATE CONSTRAINT FOR (n:N) REQUIRE (n.i) IS UNIQUE";
+    database.run("CREATE (:N {i: 1}), (:N {i: 1.0})").unwrap();
+    assert_eq!(refusal(&database, constraint), broken);
+    assert_eq!(database.run("SHOW INDEXES").unwrap().rows.len(), 0);
+    database.run("MATCH (n) DELETE n").unwrap();
+    database.run(constraint).unwrap();
+    database
+        .run("UNWIND range(1, 5) AS i CREATE (:N {i: i}), (:M {i: 1})")
+        .unwrap();
+
+    for query in [
+        "CREATE (:N {i: 3})",
+        "CREATE (:N {i: 3.0})",
+        "CREATE (:N {i: 9}), (:N {i: 9})",
+        "MATCH (n:N {i: 1}) SET n.i = 2",
+        "MATCH (n:N {i: 1}) SET n += {i: 2}",
+        "MATCH (m:M) SET m:N",
+    ] {
+        assert_eq!(refusal(&database, query), broken, "{query}");
+    }
+    for query in [
+        // Only the values at the end of the query count.
+        "MATCH (n:N) SET n.i = n.i + 1",
+        "MATCH (n:N {i: 2}) DELETE n CREATE (:N {i: 2})",
+        // Nothing equals these, not even themselves.
+        "CREATE (:N), (:N), (:N {i: 0.0 / 0.0}), (:N {i: 0.0 / 0.0})",
+        "MATCH (n:N {i: 3}) REMOVE n:N CREATE (:N {i: 3})",
+        "UNWIND [2, 2, 7, 7] AS i MERGE (n:N {i: i}) ON MATCH SET n.seen = true",
+    ] {
+        database
+            .run(query)
+            .unwrap_or_else(|error| panic!("{query}: {error}"));
+    }
+    let found = ask(
+        &database,
+        "MATCH (n:N) WHERE n.i > 0 WITH n.i AS i ORDER BY i RETURN collect(i)",
+    );
+    assert_eq!(found, Value::List((2..=7).map(Value::from).collect()));
+    assert_eq!(database.check().unwrap(), [""; 0]);
+}
+
+#[test]
+fn an_index_never_changes_an_answer() {
+    let [plain, mut indexed] = [(); 2].map(|()| Database::in_memory().unwrap());
+    for query in [
+        "CREATE INDEX FOR (n:A) ON (n.x)",
+        "CREATE INDEX FOR (n:B) ON (n.x)",
+        "CREATE INDEX FOR (n:A) ON (n.y)",
+    ] {
+        indexed.run(query).unwrap();
+    }
+    let values = [
+        "1",
+        "1.0",
+        "2",
+        "-0.0",
+        "0",
+        "9007199254740993",
+        "9007199254740992.0",
+        "'1'",
+        "''",
+        "true",
+        "null",
+        "0.0 / 0.0",
+        "[1, 2]",
+        "[1.0, 2]",
+        "[]",
+        "date('2020-01-01')",
+        "datetime('2020-01-01T00:00Z')",
+        "datetime('2020-01-01T01:00+01:00')",
+    ];
+    let long = format!("'{}'", "long".repeat(40));
+    let values: Vec<&str> = values.into_iter().chain([&long[..]]).collect();
+    let both = |query: &str| {
+        let [a, b] = [&plain, &indexed].map(|database| match database.run(query) {
+            Ok(answer) => {
+                let mut rows: Vec<String> =
+                    answer.rows.iter().map(|row| format!("{row:?}")).collect();
+                rows.sort_unstable();
+                Ok(rows)
+            }
+            Err(error) => Err(error.to_string()),
+        });
+        assert_eq!(a, b, "{query}");
+    };
+    // More nodes than a scan is worth.
+    both("UNWIND range(1, 30) AS i CREATE (:A {x: -i, y: i})-[:R]->(:B {x: -i, a: i})");
+    for (i, value) in values.iter().enumerate() {
+        let other = values[(i * 7 + 3) % values.len()];
+        for query in [
+            format!("CREATE (:A {{x: {value}, y: {i}}})-[:R]->(:B {{x: {other}, a: {i}}})"),
+            format!("CREATE (:A:B {{x: {other}, y: {i}}})"),
+            format!("MERGE (n:A {{y: {i}}}) SET n.x = {value}, n.z = 1"),
+            format!("MATCH (n:B {{a: {}}}) SET n:A REMOVE n:B", i / 2),
+            format!("MATCH (n:A {{y: {}}}) DETACH DELETE n", i / 3),
+        ] {
+            both(&query);
+        }
+        for value in [value, other] {
+            for query in [
+                format!("MATCH (n:A {{x: {value}}}) RETURN n"),
+                format!("MATCH (n) WHERE {value} = n.x AND n:B RETURN n"),
+                format!("MATCH (n:A:B) WHERE n.x = {value} OR n.y = 3 RETURN n"),
+                format!("MATCH (n:A) WHERE n.x = [{value}][0] AND n.y > 2 RETURN n"),
+                format!("MATCH (a:A {{x: {value}}})-[r]->(b:B) RETURN a, r, b"),
+                format!("MATCH (a:A)-[r]->(b:B {{x: {value}}}) RETURN a, r, b"),
+                format!("UNWIND [{value}, {other}] AS v MATCH (n:A {{x: v}}) RETURN n, v"),
+                format!("UNWIND [{value}, 1] AS v OPTIONAL MATCH (n:B {{x: v}}) RETURN n, v"),
+            ] {
+                both(&query);
+            }
+        }
+    }
+    for query in [
+        "MATCH (a:A), (b:B {a: a.y}) RETURN a, b",
+        "MATCH (a:A), (b:B {x: a.x}) RETURN a, b",
+        "MATCH (a:A {y: 5}), (b:A {y: a.y + 1}) RETURN a, b",
+        "MATCH (n:A) WHERE n.x = n.y RETURN n",
+        "MATCH (n:A) WHERE n.x = n.x RETURN n",
+        "MATCH (a:A {y: 4})-[r:R]->(b) WHERE a.y = b.a RETURN a, b",
+        "MATCH (a:A) WHERE EXISTS { MATCH (b:B {x: a.x}) } RETURN a",
+        "MATCH (n:A) WHERE n.y = 1 / 0 RETURN n",
+        "MATCH (n:A) WHERE n.y = 1 + null RETURN n",
+        "MATCH (n:A {y: 7}) SET n.y = 1000 WITH n MATCH (m:A {y: 1000}) RETURN m",
+        "MATCH (n:A {y: 8}) DETACH DELETE n WITH 1 AS one MATCH (m:A {y: 8}) RETURN m",
+    ] {
+        both(query);
+    }
+    assert_eq!(indexed.check().unwrap(), [""; 0]);
 }
 
 #[test]
