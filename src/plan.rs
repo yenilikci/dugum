@@ -146,6 +146,8 @@ pub(crate) struct Pattern {
     pub(crate) tests: Vec<(Expr, Vec<usize>)>,
     /// The length of the row with the slots of this pattern.
     pub(crate) width: usize,
+    /// The slots without a name, which only this pattern can read.
+    pub(crate) unnamed: Vec<usize>,
 }
 
 #[derive(Debug)]
@@ -578,6 +580,7 @@ impl Planner<'_> {
             paths: Vec::new(),
             tests: Vec::new(),
             width: 0,
+            unnamed: Vec::new(),
         };
         let mut node_properties = Vec::new();
         let mut relationship_properties = Vec::new();
@@ -617,6 +620,9 @@ impl Planner<'_> {
             });
         }
         pattern.width = self.scope.len();
+        pattern.unnamed = (old..pattern.width)
+            .filter(|slot| self.scope[*slot].name.is_none())
+            .collect();
         let creates = matches!(purpose, Purpose::Create | Purpose::Merge);
         for (at, properties) in node_properties {
             let Some(properties) = properties else {

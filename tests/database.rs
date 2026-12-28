@@ -449,6 +449,37 @@ fn an_index_does_not_fix_a_random_value() {
 }
 
 #[test]
+fn a_query_sees_its_own_changes_to_what_it_has_read() {
+    let two = "MATCH (:N)-[:R]->(:N)-[:R]->(end:N)";
+    for change in [
+        "MATCH (n:N {i: 1}) REMOVE n:N",
+        "MATCH (n:M) SET n:N",
+        "MATCH (n:N {i: 1}) DETACH DELETE n",
+        "MATCH (:N {i: 1})-[r:R]->(:N) DELETE r",
+        "MATCH (a:N {i: 1}), (b:N {i: 3}) CREATE (a)-[:R]->(b)",
+        "MATCH (a:N {i: 1}) CREATE (a)-[:R]->(:N)",
+        "MATCH (a:N {i: 1}), (b:N {i: 3}) MERGE (a)-[:R]->(b)",
+    ] {
+        let database = Database::in_memory().unwrap();
+        database
+            .run(
+                "CREATE (a:N {i: 1})-[:R]->(b:N {i: 2})-[:R]->(c:N {i: 3})-[:R]->(a), \
+                (a)-[:R]->(:M)-[:R]->(b)",
+            )
+            .unwrap();
+        // The first parts read often enough to keep the labels and the relationships.
+        let query = format!(
+            "{two} WITH count(*) AS x {two} WITH x, count(*) AS y {change} \
+            WITH DISTINCT y OPTIONAL {two} RETURN y, count(end)"
+        );
+        let answer = database.run(&query).unwrap();
+        let after = ask(&database, &format!("{two} RETURN count(*)"));
+        assert_ne!(after, 3.into(), "{change} changes nothing");
+        assert_eq!(answer.rows, [[3.into(), after]], "{change}");
+    }
+}
+
+#[test]
 fn threads_can_share_a_database() {
     let database = Database::in_memory().unwrap();
     database.run("CREATE (:Counter {n: 0})").unwrap();

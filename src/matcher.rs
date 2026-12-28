@@ -245,7 +245,14 @@ impl Engine<'_> {
                 }
                 let Some((_, node, go)) = best else { break };
                 known[node] = true;
-                let reached = vec![(node, labels[node].clone())];
+                // Where it starts, the nodes already have this label.
+                let given = match go {
+                    Go::Scan { label, .. } => label,
+                    Go::Seek { label, .. } => Some(label),
+                    _ => None,
+                };
+                let others = labels[node].iter().copied();
+                let reached = vec![(node, others.filter(|l| Some(*l) != given).collect())];
                 moves.push(Move {
                     go,
                     reached,
@@ -567,7 +574,7 @@ impl Search<'_, '_> {
     ) -> Result<bool> {
         let slot = self.pattern.nodes[node].slot;
         for id in ids {
-            self.row[slot] = Value::node(id?);
+            put_node(&mut self.row[slot], id?);
             if !self.arrive(at)? {
                 return Ok(false);
             }
@@ -635,7 +642,15 @@ impl Search<'_, '_> {
             self.row[slot] = Value::Path(Box::new(value));
         }
         if self.passes(&self.route.last_tests)? {
-            (self.found)(self.row.clone())
+            let unnamed = &self.pattern.unnamed;
+            let row = self.row.iter().enumerate().map(|(slot, value)| {
+                if unnamed.contains(&slot) {
+                    Value::Null
+                } else {
+                    value.clone()
+                }
+            });
+            (self.found)(row.collect())
         } else {
             Ok(true)
         }
@@ -649,19 +664,20 @@ impl Search<'_, '_> {
             }
             _ => None,
         };
-        for hop in self
-            .engine
-            .graph
-            .hops(from, expand.direction, expand.types)?
-        {
-            if self.used.contains(&hop.relationship)
+        let wanted = expand.closes.then(|| self.node(self.end(expand)));
+        let graph = &self.engine.graph;
+        let hops = graph.kept_hops(from, expand.direction, expand.types)?;
+        for hop in hops.iter() {
+            if wanted.is_some_and(|to| to != hop.to)
+                || self.used.contains(&hop.relationship)
                 || bound.is_some_and(|id| id != hop.relationship)
             {
                 continue;
             }
             self.used.push(hop.relationship);
-            self.walks[expand.relationship] = vec![hop];
-            self.row[slot] = Value::Relationship(Box::new(to_relationship(&hop)));
+            self.walks[expand.relationship].clear();
+            self.walks[expand.relationship].push(*hop);
+            put_relationship(&mut self.row[slot], hop);
             let go_on = self.land(expand, hop.to)?;
             self.used.pop();
             if !go_on {
@@ -693,12 +709,7 @@ impl Search<'_, '_> {
             return Ok(false);
         }
         if most != Some(0) {
-            levels.push(
-                self.engine
-                    .graph
-                    .hops(from, expand.direction, expand.types)?
-                    .into_iter(),
-            );
+            levels.push(self.each_hop(expand, from)?);
         }
         while let Some(level) = levels.last_mut() {
             let Some(hop) = level.next() else {
@@ -720,17 +731,23 @@ impl Search<'_, '_> {
                 return Ok(false);
             }
             if most.is_none_or(|most| length < most) {
-                let hops = self
-                    .engine
-                    .graph
-                    .hops(hop.to, expand.direction, expand.types)?;
-                levels.push(hops.into_iter());
+                levels.push(self.each_hop(expand, hop.to)?);
             } else {
                 walk.pop();
                 self.used.pop();
             }
         }
         Ok(true)
+    }
+
+    fn each_hop(
+        &self,
+        expand: &Expand<'_>,
+        from: u64,
+    ) -> Result<impl Iterator<Item = Hop> + use<>> {
+        let graph = &self.engine.graph;
+        let hops = graph.kept_hops(from, expand.direction, expand.types)?;
+        Ok((0..hops.len()).map(move |at| hops[at]))
     }
 
     fn has_properties(&self, hop: &Hop, wanted: Option<&Value>) -> Result<bool> {
@@ -771,20 +788,25 @@ impl Search<'_, '_> {
 
     /// Puts the node at the end of a move into the row, or compares it with the row.
     fn land(&mut self, expand: &Expand<'_>, to: u64) -> Result<bool> {
-        let pattern = &self.pattern.relationships[expand.relationship];
-        let end = if expand.backwards {
-            pattern.from
-        } else {
-            pattern.to
-        };
+        let end = self.end(expand);
         if expand.closes {
             if self.node(end) != to {
                 return Ok(true);
             }
         } else {
-            self.row[self.pattern.nodes[end].slot] = Value::node(to);
+            put_node(&mut self.row[self.pattern.nodes[end].slot], to);
         }
         self.arrive(expand.at)
+    }
+
+    /// The node that a move leads to.
+    fn end(&self, expand: &Expand<'_>) -> usize {
+        let pattern = &self.pattern.relationships[expand.relationship];
+        if expand.backwards {
+            pattern.from
+        } else {
+            pattern.to
+        }
     }
 
     fn go_to_ends(
@@ -842,6 +864,22 @@ struct Expand<'a> {
     closes: bool,
     direction: Direction,
     types: Option<&'a [u32]>,
+}
+
+/// Uses the memory of the node that was there before, as this runs for every step.
+fn put_node(value: &mut Value, id: u64) {
+    match value {
+        Value::Node(node) => node.id = id,
+        value => *value = Value::node(id),
+    }
+}
+
+/// Like [`put_node`].
+fn put_relationship(value: &mut Value, hop: &Hop) {
+    match value {
+        Value::Relationship(old) => **old = to_relationship(hop),
+        value => *value = Value::Relationship(Box::new(to_relationship(hop))),
+    }
 }
 
 fn to_relationship(hop: &Hop) -> Relationship {

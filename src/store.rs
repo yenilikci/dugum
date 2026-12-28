@@ -1,7 +1,9 @@
 //! The graph in redb tables, seen from inside one transaction.
 
 use std::cell::RefCell;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 
 use redb::{
     ReadOnlyTable, ReadTransaction, ReadableTable, ReadableTableMetadata, Table, TableDefinition,
@@ -91,11 +93,33 @@ macro_rules! on {
     };
 }
 
+/// How many relationships are kept in memory at most, which is about 32 MB. A node
+/// counts as three more, for its place in the map.
+const MOST_KEPT: usize = 1 << 20;
+
+/// What a search asks for again and again. A change to the graph empties it.
+#[derive(Default)]
+struct Kept {
+    hops: HashMap<(u64, Direction, Option<u32>), Rc<[Hop]>>,
+    /// What counts towards [`MOST_KEPT`].
+    size: usize,
+    labels: HashMap<u32, Labelled>,
+}
+
+/// The nodes with a label.
+enum Labelled {
+    /// How often to ask the table before it is cheaper to read all of them.
+    Ask(u64),
+    /// A bit for each node, by its id.
+    Bits(Vec<u64>),
+}
+
 /// One transaction's view of the graph.
 pub(crate) struct Graph<'t> {
     tables: Tables<'t>,
     name_ids: RefCell<HashMap<String, u32>>,
     names: RefCell<HashMap<u32, String>>,
+    kept: RefCell<Kept>,
     next_node: u64,
     next_relationship: u64,
     label_changes: HashMap<u32, i64>,
@@ -115,7 +139,7 @@ pub(crate) struct Index {
 /// A label, a property and the key of a value.
 type Place = (u32, u32, Vec<u8>);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Direction {
     Outgoing,
     Incoming,
@@ -263,6 +287,7 @@ impl<'t> Graph<'t> {
             tables,
             name_ids: RefCell::default(),
             names: RefCell::default(),
+            kept: RefCell::default(),
             next_node,
             next_relationship,
             label_changes: HashMap::new(),
@@ -408,7 +433,43 @@ impl<'t> Graph<'t> {
     }
 
     pub(crate) fn has_label(&self, node: u64, label: u32) -> Result<bool> {
-        Ok(on!(self, labels => labels.get((label, node)).map_err(storage)?.is_some()))
+        let kept = &mut self.kept.borrow_mut().labels;
+        let labelled = match kept.entry(label) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                // The bits also cost something for the nodes without the label.
+                let size = self.label_count(label)?.max(self.next_node / 64);
+                entry.insert(Labelled::Ask(size / 2))
+            }
+        };
+        let place = |id: u64| {
+            (
+                usize::try_from(id / 64).unwrap_or(usize::MAX),
+                1 << (id % 64),
+            )
+        };
+        if let Labelled::Ask(left) = labelled {
+            if *left > 0 {
+                *left -= 1;
+                return Ok(
+                    on!(self, labels => labels.get((label, node)).map_err(storage)?.is_some()),
+                );
+            }
+            let mut bits = Vec::new();
+            for id in self.scan(Some(label))? {
+                let (word, bit) = place(id?);
+                if word >= bits.len() {
+                    bits.resize(word + 1, 0);
+                }
+                bits[word] |= bit;
+            }
+            *labelled = Labelled::Bits(bits);
+        }
+        let Labelled::Bits(bits) = labelled else {
+            return Ok(false);
+        };
+        let (word, bit) = place(node);
+        Ok(bits.get(word).is_some_and(|bits| bits & bit != 0))
     }
 
     /// The nodes with this label, or all nodes, in the order of their ids.
@@ -427,6 +488,38 @@ impl<'t> Graph<'t> {
         Ok(Box::new(
             entries.map(|entry| Ok(entry.map_err(storage)?.0.value())),
         ))
+    }
+
+    /// Like [`Self::hops`], but keeps the answer for the next time.
+    pub(crate) fn kept_hops(
+        &self,
+        node: u64,
+        direction: Direction,
+        types: Option<&[u32]>,
+    ) -> Result<Rc<[Hop]>> {
+        let kind = match types {
+            None => None,
+            Some([kind]) => Some(*kind),
+            Some(_) => return Ok(self.hops(node, direction, types)?.into()),
+        };
+        let key = (node, direction, kind);
+        if let Some(hops) = self.kept.borrow().hops.get(&key) {
+            return Ok(hops.clone());
+        }
+        let hops: Rc<[Hop]> = self.hops(node, direction, types)?.into();
+        let kept = &mut *self.kept.borrow_mut();
+        if kept.size + hops.len() < MOST_KEPT {
+            kept.size += hops.len() + 3;
+            kept.hops.insert(key, hops.clone());
+        }
+        Ok(hops)
+    }
+
+    /// Call it when relationships change.
+    fn forget_hops(&mut self) {
+        let kept = self.kept.get_mut();
+        kept.hops.clear();
+        kept.size = 0;
     }
 
     /// The relationships of a node, those of `types` only unless it is `None`.
@@ -502,6 +595,9 @@ impl<'t> Graph<'t> {
             let old = self.node(id)?;
             self.move_in_indexes(id, old.as_ref(), Some(record))?;
         }
+        if record.labels != old_labels {
+            self.kept.get_mut().labels.clear();
+        }
         let tables = self.writable()?;
         tables.nodes.insert(id, bytes.as_slice()).map_err(storage)?;
         for label in record.labels.iter().filter(|l| !old_labels.contains(l)) {
@@ -525,6 +621,7 @@ impl<'t> Graph<'t> {
             return Ok(());
         };
         self.move_in_indexes(id, Some(&record), None)?;
+        self.kept.get_mut().labels.clear();
         let tables = self.writable()?;
         tables.nodes.remove(id).map_err(storage)?;
         for label in &record.labels {
@@ -540,6 +637,7 @@ impl<'t> Graph<'t> {
         let id = self.next_relationship;
         self.next_relationship += 1;
         self.put_relationship(id, record)?;
+        self.forget_hops();
         let RelationshipRecord {
             kind, start, end, ..
         } = *record;
@@ -573,6 +671,7 @@ impl<'t> Graph<'t> {
         else {
             return Ok(());
         };
+        self.forget_hops();
         let tables = self.writable()?;
         tables.relationships.remove(id).map_err(storage)?;
         tables.outgoing.remove((start, kind, id)).map_err(storage)?;
