@@ -2,6 +2,8 @@
 
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
+**Ties that hold.**
+
 An embedded graph database: a property graph in one file, asked with openCypher queries. There is no server. Use it as a Rust library or from the command line.
 
 - **One file.** Every query is a transaction. Its changes are on the disk when the call returns, and after an error none of them are.
