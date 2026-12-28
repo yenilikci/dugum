@@ -150,6 +150,20 @@ pub(crate) struct Pattern {
     pub(crate) unnamed: Vec<usize>,
 }
 
+impl Pattern {
+    /// A copy of a row that fits, without what nothing can read later.
+    pub(crate) fn copy(&self, row: &[Value]) -> Vec<Value> {
+        let values = row.iter().enumerate().map(|(slot, value)| {
+            if self.unnamed.contains(&slot) {
+                Value::Null
+            } else {
+                value.clone()
+            }
+        });
+        values.collect()
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct NodePattern {
     pub(crate) slot: usize,

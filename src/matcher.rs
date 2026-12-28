@@ -80,13 +80,14 @@ struct Condition {
 }
 
 impl Engine<'_> {
-    /// Calls `found` with each row that fits, until it returns false.
+    /// Calls `found` with each row that fits, until it returns false. The search goes on
+    /// with the same row, so [`Pattern::copy`] makes one to keep.
     /// Returns false if it was stopped that way.
     pub(crate) fn matches(
         &self,
         pattern: &Pattern,
         mut row: Row,
-        found: &mut dyn FnMut(Row) -> Result<bool>,
+        found: &mut dyn FnMut(&mut Row) -> Result<bool>,
     ) -> Result<bool> {
         let nodes = pattern.nodes.iter().filter(|n| n.bound);
         for (slot, is_node) in nodes.map(|n| (n.slot, true)).chain(
@@ -504,7 +505,7 @@ struct Search<'a, 't> {
     used: Vec<u64>,
     /// The hops of each relationship pattern, from its `from` to its `to`.
     walks: Vec<Vec<Hop>>,
-    found: &'a mut dyn FnMut(Row) -> Result<bool>,
+    found: &'a mut dyn FnMut(&mut Row) -> Result<bool>,
 }
 
 impl Search<'_, '_> {
@@ -642,15 +643,7 @@ impl Search<'_, '_> {
             self.row[slot] = Value::Path(Box::new(value));
         }
         if self.passes(&self.route.last_tests)? {
-            let unnamed = &self.pattern.unnamed;
-            let row = self.row.iter().enumerate().map(|(slot, value)| {
-                if unnamed.contains(&slot) {
-                    Value::Null
-                } else {
-                    value.clone()
-                }
-            });
-            (self.found)(row.collect())
+            (self.found)(&mut self.row)
         } else {
             Ok(true)
         }

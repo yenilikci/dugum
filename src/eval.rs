@@ -163,8 +163,8 @@ impl Engine<'_> {
             }
             Expr::PatternComprehension { pattern, result } => {
                 let mut results = Vec::new();
-                self.matches(pattern, row.clone(), &mut |mut row| {
-                    results.push(self.eval(result, &mut row)?);
+                self.matches(pattern, row.clone(), &mut |row| {
+                    results.push(self.eval(result, row)?);
                     Ok(true)
                 })?;
                 Value::List(results)
@@ -179,7 +179,7 @@ impl Engine<'_> {
         })
     }
 
-    fn eval_all(&self, exprs: &[Expr], row: &mut Row) -> Result<Vec<Value>> {
+    pub(crate) fn eval_all(&self, exprs: &[Expr], row: &mut Row) -> Result<Vec<Value>> {
         exprs.iter().map(|expr| self.eval(expr, row)).collect()
     }
 

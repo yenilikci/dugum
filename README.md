@@ -73,6 +73,7 @@ A constraint is an index that also refuses a second node with the same value. It
 - Relationships have no property index.
 - One process can have the file open at a time. In it, any number of threads can read while one writes.
 - The result of a query is kept in memory as a whole.
+- An open database keeps up to about 32 MB of the relationships and labels that it has read. Queries that run at the same time do not share them, and a query that changes any of them empties them.
 - `reduce` and regular expressions (`=~`) are missing; the TCK does not cover them.
 - Very long queries are refused: at most 1000 clauses that read, and expressions nested 100 deep, or 250 deep in all clauses together. Clauses that only add or change data have no limit.
 - The power cuts are simulated. A disk that says it has saved data when it has not can still lose it.

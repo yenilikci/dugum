@@ -448,35 +448,101 @@ fn an_index_does_not_fix_a_random_value() {
     assert_eq!(ask(&database, query), 2.into());
 }
 
+const TWO: &str = "MATCH (:N)-[:R]->(:N)-[:R]->(end:N)";
+
+/// Each of these changes how often [`TWO`] fits [`small_graph`], which is 3 times.
+const CHANGES: [&str; 7] = [
+    "MATCH (n:N {i: 1}) REMOVE n:N",
+    "MATCH (n:M) SET n:N",
+    "MATCH (n:N {i: 1}) DETACH DELETE n",
+    "MATCH (:N {i: 1})-[r:R]->(:N) DELETE r",
+    "MATCH (a:N {i: 1}), (b:N {i: 3}) CREATE (a)-[:R]->(b)",
+    "MATCH (a:N {i: 1}) CREATE (a)-[:R]->(:N)",
+    "MATCH (a:N {i: 1}), (b:N {i: 3}) MERGE (a)-[:R]->(b)",
+];
+
+fn small_graph() -> Database {
+    let database = Database::in_memory().unwrap();
+    database
+        .run(
+            "CREATE (a:N {i: 1})-[:R]->(b:N {i: 2})-[:R]->(c:N {i: 3})-[:R]->(a), \
+            (a)-[:R]->(:M)-[:R]->(b)",
+        )
+        .unwrap();
+    database
+}
+
 #[test]
 fn a_query_sees_its_own_changes_to_what_it_has_read() {
-    let two = "MATCH (:N)-[:R]->(:N)-[:R]->(end:N)";
-    for change in [
-        "MATCH (n:N {i: 1}) REMOVE n:N",
-        "MATCH (n:M) SET n:N",
-        "MATCH (n:N {i: 1}) DETACH DELETE n",
-        "MATCH (:N {i: 1})-[r:R]->(:N) DELETE r",
-        "MATCH (a:N {i: 1}), (b:N {i: 3}) CREATE (a)-[:R]->(b)",
-        "MATCH (a:N {i: 1}) CREATE (a)-[:R]->(:N)",
-        "MATCH (a:N {i: 1}), (b:N {i: 3}) MERGE (a)-[:R]->(b)",
-    ] {
-        let database = Database::in_memory().unwrap();
-        database
-            .run(
-                "CREATE (a:N {i: 1})-[:R]->(b:N {i: 2})-[:R]->(c:N {i: 3})-[:R]->(a), \
-                (a)-[:R]->(:M)-[:R]->(b)",
-            )
-            .unwrap();
+    for change in CHANGES {
+        let database = small_graph();
         // The first parts read often enough to keep the labels and the relationships.
         let query = format!(
-            "{two} WITH count(*) AS x {two} WITH x, count(*) AS y {change} \
-            WITH DISTINCT y OPTIONAL {two} RETURN y, count(end)"
+            "{TWO} WITH count(*) AS x {TWO} WITH x, count(*) AS y {change} \
+            WITH DISTINCT y OPTIONAL {TWO} RETURN y, count(end)"
         );
         let answer = database.run(&query).unwrap();
-        let after = ask(&database, &format!("{two} RETURN count(*)"));
+        let after = ask(&database, &format!("{TWO} RETURN count(*)"));
         assert_ne!(after, 3.into(), "{change} changes nothing");
         assert_eq!(answer.rows, [[3.into(), after]], "{change}");
     }
+}
+
+#[test]
+fn a_query_sees_the_changes_of_the_queries_before_it() {
+    let count = format!("{TWO} RETURN count(*)");
+    for change in CHANGES {
+        let (warm, cold) = (small_graph(), small_graph());
+        for _ in 0..3 {
+            assert_eq!(ask(&warm, &count), 3.into());
+        }
+        // A change that fails changes nothing.
+        refusal(
+            &warm,
+            &format!("{change} WITH 1 AS one RETURN toInteger([one])"),
+        );
+        assert_eq!(ask(&warm, &count), 3.into(), "{change}");
+        for database in [&warm, &cold] {
+            database.run(change).unwrap();
+        }
+        assert_ne!(ask(&cold, &count), 3.into(), "{change}");
+        assert_eq!(ask(&warm, &count), ask(&cold, &count), "{change}");
+    }
+}
+
+#[test]
+fn threads_see_their_own_changes_at_once() {
+    // In a file, a commit takes long enough for others to start while it runs.
+    let folder = Folder::new();
+    let database = Database::open(folder.0.join("graph")).unwrap();
+    database
+        .run("UNWIND range(0, 2) AS i CREATE (:Hub {i: i})")
+        .unwrap();
+    let running = AtomicUsize::new(3);
+    thread::scope(|scope| {
+        for hub in 0..3 {
+            let (database, running) = (&database, &running);
+            scope.spawn(move || {
+                let find = format!("MATCH (h:Hub {{i: {hub}}})");
+                let change = format!("{find} CREATE (h)-[:R]->(:N)-[:R]->(:N)");
+                let count = format!("{find}-[:R]->(:N)-[:R]->(:N) RETURN count(*)");
+                let wrong = (1..=30).find(|steps| {
+                    database.run(&change).unwrap();
+                    ask(database, &count) != Value::from(*steps)
+                });
+                running.fetch_sub(1, Ordering::Relaxed);
+                assert_eq!(wrong, None);
+            });
+        }
+        scope.spawn(|| {
+            while running.load(Ordering::Relaxed) > 0 {
+                ask(
+                    &database,
+                    "MATCH (:Hub)-[:R]->(:N)-[:R]->(:N) RETURN count(*)",
+                );
+            }
+        });
+    });
 }
 
 #[test]

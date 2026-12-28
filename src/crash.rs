@@ -7,6 +7,7 @@
 //!
 //! The file starts out complete, as `Database::open` never shows a half-made one.
 
+use std::cell::RefCell;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -184,7 +185,8 @@ type Contents = (
 
 fn contents(database: &redb::Database) -> Contents {
     let transaction = database.begin_read().unwrap();
-    let graph = Graph::read(&transaction).unwrap();
+    let kept = RefCell::default();
+    let graph = Graph::read(&transaction, &kept).unwrap();
     assert_eq!(graph.contradictions().unwrap(), [""; 0]);
     let ids: Vec<u64> = graph.scan(None).unwrap().map(Result::unwrap).collect();
     let mut nodes = Vec::new();
@@ -203,7 +205,8 @@ fn contents(database: &redb::Database) -> Contents {
 fn change(database: &redb::Database, seed: u64) -> Result<()> {
     let mut random = Random(seed);
     let transaction = database.begin_write().map_err(storage)?;
-    let mut graph = Graph::write(&transaction)?;
+    let kept = RefCell::default();
+    let mut graph = Graph::write(&transaction, &kept)?;
     let labels = [graph.make_name("Person")?, graph.make_name("City")?];
     let kind = graph.make_name(["KNOWS", "LIVES_IN"][random.below(2)])?;
     let name = graph.make_name("name")?;

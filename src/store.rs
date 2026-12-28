@@ -3,11 +3,12 @@
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
-use std::rc::Rc;
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use redb::{
-    ReadOnlyTable, ReadTransaction, ReadableTable, ReadableTableMetadata, Table, TableDefinition,
-    TableHandle, WriteTransaction,
+    ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata, Table,
+    TableDefinition, TableHandle, WriteTransaction,
 };
 
 use crate::codec::{KeyRange, NodeRecord, Properties, RelationshipRecord, index_key};
@@ -94,13 +95,19 @@ macro_rules! on {
 }
 
 /// How many relationships are kept in memory at most, which is about 32 MB. A node
-/// counts as three more, for its place in the map.
+/// counts as three more, for its place in the map, and 256 bits of a label as one.
 const MOST_KEPT: usize = 1 << 20;
 
-/// What a search asks for again and again. A change to the graph empties it.
+/// What searches ask for again and again. A change to the graph empties it.
 #[derive(Default)]
-struct Kept {
-    hops: HashMap<(u64, Direction, Option<u32>), Rc<[Hop]>>,
+pub(crate) struct Kept {
+    /// The state of the graph that it belongs to, if other queries may use it.
+    version: Option<u64>,
+    /// Whether this transaction changed something that is kept here.
+    changed: bool,
+    /// Whether there was no room for something.
+    full: bool,
+    hops: HashMap<(u64, Direction, Option<u32>), Arc<[Hop]>>,
     /// What counts towards [`MOST_KEPT`].
     size: usize,
     labels: HashMap<u32, Labelled>,
@@ -114,12 +121,103 @@ enum Labelled {
     Bits(Vec<u64>),
 }
 
+impl Kept {
+    /// Call it when relationships or labels change.
+    fn forget(&mut self) {
+        *self = Self {
+            changed: true,
+            ..Self::default()
+        };
+    }
+
+    /// Whether there is room for this much more. Counts it if there is.
+    fn has_room(&mut self, size: usize) -> bool {
+        let fits = self.size + size <= MOST_KEPT;
+        if fits {
+            self.size += size;
+        } else {
+            self.full = true;
+        }
+        fits
+    }
+}
+
+/// Hands what one query has read to the next one. Queries that run at the same time do
+/// not share it, so none of them waits for another.
+#[derive(Default)]
+pub(crate) struct Shelf(Mutex<Shelved>);
+
+#[derive(Default)]
+struct Shelved {
+    kept: Option<Kept>,
+    /// Goes up before each commit that changes relationships or labels.
+    version: u64,
+    /// The number of those commits that have not returned yet.
+    commits: usize,
+}
+
+impl fmt::Debug for Shelf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Shelf").finish_non_exhaustive()
+    }
+}
+
+impl Shelf {
+    fn lock(&self) -> MutexGuard<'_, Shelved> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Starts to read, with what is kept of exactly the state that the transaction sees.
+    pub(crate) fn begin_read(&self, database: &redb::Database) -> Result<(ReadTransaction, Kept)> {
+        // No commit can start or end between the two, as both need the lock.
+        let mut shelved = self.lock();
+        let transaction = database.begin_read().map_err(storage)?;
+        if shelved.commits > 0 {
+            // It is not known which state this is.
+            return Ok((transaction, Kept::default()));
+        }
+        let mut kept = shelved.kept.take().unwrap_or_default();
+        kept.version = Some(shelved.version);
+        Ok((transaction, kept))
+    }
+
+    /// Takes back what [`Self::begin_read`] gave.
+    pub(crate) fn put_back(&self, kept: Kept) {
+        let mut shelved = self.lock();
+        // What is full would keep the oldest nodes for ever, so it starts again.
+        if kept.version == Some(shelved.version)
+            && !kept.full
+            && shelved.kept.as_ref().is_none_or(|k| k.size <= kept.size)
+        {
+            shelved.kept = Some(kept);
+        }
+    }
+
+    /// Commits, and empties the shelf if the transaction changed what is on it.
+    pub(crate) fn commit(&self, transaction: WriteTransaction, kept: &RefCell<Kept>) -> Result<()> {
+        if !kept.borrow().changed {
+            return transaction.commit().map_err(storage);
+        }
+        {
+            let mut shelved = self.lock();
+            shelved.version += 1;
+            shelved.commits += 1;
+            shelved.kept = None;
+        }
+        // The lock is free meanwhile, as a commit waits for the disk. If it panics, the
+        // count stays up and nothing is shared any more, which is safe.
+        let result = transaction.commit().map_err(storage);
+        self.lock().commits -= 1;
+        result
+    }
+}
+
 /// One transaction's view of the graph.
 pub(crate) struct Graph<'t> {
     tables: Tables<'t>,
     name_ids: RefCell<HashMap<String, u32>>,
     names: RefCell<HashMap<u32, String>>,
-    kept: RefCell<Kept>,
+    kept: &'t RefCell<Kept>,
     next_node: u64,
     next_relationship: u64,
     label_changes: HashMap<u32, i64>,
@@ -242,7 +340,7 @@ fn read_indexes(table: &impl ReadableTable<(u32, u32), bool>) -> Result<Vec<Inde
 }
 
 impl<'t> Graph<'t> {
-    pub(crate) fn read(transaction: &ReadTransaction) -> Result<Self> {
+    pub(crate) fn read(transaction: &ReadTransaction, kept: &'t RefCell<Kept>) -> Result<Self> {
         let tables = ReadTables {
             names: transaction.open_table(NAMES).map_err(storage)?,
             name_ids: transaction.open_table(NAME_IDS).map_err(storage)?,
@@ -255,10 +353,19 @@ impl<'t> Graph<'t> {
             index_entries: transaction.open_table(INDEX_ENTRIES).map_err(storage)?,
         };
         let indexes = read_indexes(&transaction.open_table(INDEXES).map_err(storage)?)?;
-        Ok(Self::new(Tables::Read(Box::new(tables)), 0, 0, indexes))
+        Ok(Self::new(
+            Tables::Read(Box::new(tables)),
+            kept,
+            0,
+            0,
+            indexes,
+        ))
     }
 
-    pub(crate) fn write(transaction: &'t WriteTransaction) -> Result<Self> {
+    pub(crate) fn write(
+        transaction: &'t WriteTransaction,
+        kept: &'t RefCell<Kept>,
+    ) -> Result<Self> {
         let tables = tables_of(transaction)?;
         let next = |name| -> Result<u64> {
             Ok(tables
@@ -271,6 +378,7 @@ impl<'t> Graph<'t> {
         let indexes = read_indexes(&tables.indexes)?;
         Ok(Self::new(
             Tables::Write(Box::new(tables)),
+            kept,
             node,
             relationship,
             indexes,
@@ -279,6 +387,7 @@ impl<'t> Graph<'t> {
 
     fn new(
         tables: Tables<'t>,
+        kept: &'t RefCell<Kept>,
         next_node: u64,
         next_relationship: u64,
         indexes: Vec<Index>,
@@ -287,7 +396,7 @@ impl<'t> Graph<'t> {
             tables,
             name_ids: RefCell::default(),
             names: RefCell::default(),
-            kept: RefCell::default(),
+            kept,
             next_node,
             next_relationship,
             label_changes: HashMap::new(),
@@ -433,43 +542,50 @@ impl<'t> Graph<'t> {
     }
 
     pub(crate) fn has_label(&self, node: u64, label: u32) -> Result<bool> {
-        let kept = &mut self.kept.borrow_mut().labels;
-        let labelled = match kept.entry(label) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                // The bits also cost something for the nodes without the label.
-                let size = self.label_count(label)?.max(self.next_node / 64);
-                entry.insert(Labelled::Ask(size / 2))
-            }
-        };
+        let kept = &mut *self.kept.borrow_mut();
         let place = |id: u64| {
             (
                 usize::try_from(id / 64).unwrap_or(usize::MAX),
                 1 << (id % 64),
             )
         };
-        if let Labelled::Ask(left) = labelled {
-            if *left > 0 {
-                *left -= 1;
-                return Ok(
-                    on!(self, labels => labels.get((label, node)).map_err(storage)?.is_some()),
-                );
-            }
-            let mut bits = Vec::new();
-            for id in self.scan(Some(label))? {
-                let (word, bit) = place(id?);
-                if word >= bits.len() {
-                    bits.resize(word + 1, 0);
-                }
-                bits[word] |= bit;
-            }
-            *labelled = Labelled::Bits(bits);
+        if let Entry::Vacant(entry) = kept.labels.entry(label) {
+            // The bits also cost something for the nodes without the label.
+            let size = self.label_count(label)?.max(self.last_with(label)? / 64);
+            entry.insert(Labelled::Ask(size / 2));
         }
-        let Labelled::Bits(bits) = labelled else {
-            return Ok(false);
-        };
-        let (word, bit) = place(node);
-        Ok(bits.get(word).is_some_and(|bits| bits & bit != 0))
+        if let Some(Labelled::Ask(left)) = kept.labels.get_mut(&label) {
+            if *left == 0 {
+                let words = place(self.last_with(label)?).0 + 1;
+                if kept.has_room(words.div_ceil(4)) {
+                    let mut bits = vec![0; words];
+                    for id in self.scan(Some(label))? {
+                        let (word, bit) = place(id?);
+                        bits[word] |= bit;
+                    }
+                    kept.labels.insert(label, Labelled::Bits(bits));
+                } else {
+                    kept.labels.insert(label, Labelled::Ask(u64::MAX));
+                }
+            } else {
+                *left -= 1;
+            }
+        }
+        if let Some(Labelled::Bits(bits)) = kept.labels.get(&label) {
+            let (word, bit) = place(node);
+            return Ok(bits.get(word).is_some_and(|bits| bits & bit != 0));
+        }
+        Ok(on!(self, labels => labels.get((label, node)).map_err(storage)?.is_some()))
+    }
+
+    /// The highest id of a node with this label, 0 if there is none.
+    fn last_with(&self, label: u32) -> Result<u64> {
+        let range = (label, 0)..=(label, u64::MAX);
+        let last = on!(self, labels => labels.range(range).map_err(storage)?.next_back());
+        Ok(match last {
+            Some(entry) => entry.map_err(storage)?.0.value().1,
+            None => 0,
+        })
     }
 
     /// The nodes with this label, or all nodes, in the order of their ids.
@@ -496,7 +612,7 @@ impl<'t> Graph<'t> {
         node: u64,
         direction: Direction,
         types: Option<&[u32]>,
-    ) -> Result<Rc<[Hop]>> {
+    ) -> Result<Arc<[Hop]>> {
         let kind = match types {
             None => None,
             Some([kind]) => Some(*kind),
@@ -506,20 +622,12 @@ impl<'t> Graph<'t> {
         if let Some(hops) = self.kept.borrow().hops.get(&key) {
             return Ok(hops.clone());
         }
-        let hops: Rc<[Hop]> = self.hops(node, direction, types)?.into();
+        let hops: Arc<[Hop]> = self.hops(node, direction, types)?.into();
         let kept = &mut *self.kept.borrow_mut();
-        if kept.size + hops.len() < MOST_KEPT {
-            kept.size += hops.len() + 3;
+        if kept.has_room(hops.len() + 3) {
             kept.hops.insert(key, hops.clone());
         }
         Ok(hops)
-    }
-
-    /// Call it when relationships change.
-    fn forget_hops(&mut self) {
-        let kept = self.kept.get_mut();
-        kept.hops.clear();
-        kept.size = 0;
     }
 
     /// The relationships of a node, those of `types` only unless it is `None`.
@@ -596,7 +704,7 @@ impl<'t> Graph<'t> {
             self.move_in_indexes(id, old.as_ref(), Some(record))?;
         }
         if record.labels != old_labels {
-            self.kept.get_mut().labels.clear();
+            self.kept.borrow_mut().forget();
         }
         let tables = self.writable()?;
         tables.nodes.insert(id, bytes.as_slice()).map_err(storage)?;
@@ -621,7 +729,7 @@ impl<'t> Graph<'t> {
             return Ok(());
         };
         self.move_in_indexes(id, Some(&record), None)?;
-        self.kept.get_mut().labels.clear();
+        self.kept.borrow_mut().forget();
         let tables = self.writable()?;
         tables.nodes.remove(id).map_err(storage)?;
         for label in &record.labels {
@@ -637,7 +745,7 @@ impl<'t> Graph<'t> {
         let id = self.next_relationship;
         self.next_relationship += 1;
         self.put_relationship(id, record)?;
-        self.forget_hops();
+        self.kept.borrow_mut().forget();
         let RelationshipRecord {
             kind, start, end, ..
         } = *record;
@@ -671,7 +779,7 @@ impl<'t> Graph<'t> {
         else {
             return Ok(());
         };
-        self.forget_hops();
+        self.kept.borrow_mut().forget();
         let tables = self.writable()?;
         tables.relationships.remove(id).map_err(storage)?;
         tables.outgoing.remove((start, kind, id)).map_err(storage)?;

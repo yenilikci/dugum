@@ -196,7 +196,14 @@ impl<'t> Engine<'t> {
                 let spare = optional.then(|| row.clone());
                 let go_on = self.matches(pattern, row, &mut |row| {
                     empty = false;
-                    self.push(rest, row)
+                    match &mut *rest {
+                        // These two only read the row, so they need no copy of it.
+                        [Stage::Group(groups)] => groups.add(self, row).map(|()| true),
+                        [Stage::Project(exprs, false), rest @ ..] => {
+                            self.push(rest, self.eval_all(exprs, row)?)
+                        }
+                        rest => self.push(rest, pattern.copy(row)),
+                    }
                 })?;
                 match spare {
                     Some(mut row) if empty => {
@@ -222,10 +229,7 @@ impl<'t> Engine<'t> {
                 Ok(true)
             }
             Stage::Project(exprs, append) => {
-                let mut values = Vec::with_capacity(exprs.len());
-                for expr in *exprs {
-                    values.push(self.eval(expr, &mut row)?);
-                }
+                let mut values = self.eval_all(exprs, &mut row)?;
                 if *append {
                     row.extend(values);
                     values = row;
@@ -410,7 +414,7 @@ impl<'t> Engine<'t> {
                     let old = merged.len();
                     self.check_merge(pattern, &row)?;
                     self.matches(pattern, row.clone(), &mut |row| {
-                        merged.push(row);
+                        merged.push(pattern.copy(row));
                         Ok(true)
                     })?;
                     let changes = if merged.len() == old {

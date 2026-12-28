@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind as Io;
@@ -15,7 +16,7 @@ use crate::lexer::{Spot, tokens};
 use crate::parser::parse;
 use crate::plan::{Procedures, plan};
 use crate::procedure::Procedure;
-use crate::store::{Graph, Index, prepare};
+use crate::store::{Graph, Index, Kept, Shelf, prepare};
 use crate::value::Value;
 
 /// Queries with at most this many tokens cannot be nested deep enough to need much of
@@ -47,6 +48,7 @@ pub struct Answer {
 pub struct Database {
     inner: redb::Database,
     procedures: Procedures,
+    shelf: Shelf,
 }
 
 impl Database {
@@ -76,6 +78,7 @@ impl Database {
         Ok(Self {
             inner,
             procedures: Procedures::new(),
+            shelf: Shelf::default(),
         })
     }
 
@@ -93,6 +96,7 @@ impl Database {
         Ok(Self {
             inner,
             procedures: Procedures::new(),
+            shelf: Shelf::default(),
         })
     }
 
@@ -156,12 +160,17 @@ impl Database {
         }
         let rows = if plan.writes {
             let transaction = self.inner.begin_write().map_err(storage)?;
-            let rows = Engine::new(Graph::write(&transaction)?, parameters).run(&plan)?;
-            transaction.commit().map_err(storage)?;
+            let kept = RefCell::default();
+            let rows = Engine::new(Graph::write(&transaction, &kept)?, parameters).run(&plan)?;
+            self.shelf.commit(transaction, &kept)?;
             rows
         } else {
-            let transaction = self.inner.begin_read().map_err(storage)?;
-            Engine::new(Graph::read(&transaction)?, parameters).run(&plan)?
+            let (transaction, kept) = self.shelf.begin_read(&self.inner)?;
+            let kept = RefCell::new(kept);
+            let rows = Graph::read(&transaction, &kept)
+                .and_then(|graph| Engine::new(graph, parameters).run(&plan));
+            self.shelf.put_back(kept.into_inner());
+            rows?
         };
         Ok(Answer {
             columns: plan.columns,
@@ -174,7 +183,9 @@ impl Database {
             label, property, ..
         } = change;
         let transaction = self.inner.begin_write().map_err(storage)?;
-        let mut graph = Graph::write(&transaction)?;
+        // An index changes nothing that is kept.
+        let kept = RefCell::<Kept>::default();
+        let mut graph = Graph::write(&transaction, &kept)?;
         let wanted = Index {
             label: graph.make_name(label)?,
             property: graph.make_name(property)?,
@@ -218,7 +229,8 @@ impl Database {
 
     fn show_indexes(&self) -> Result<Answer> {
         let transaction = self.inner.begin_read().map_err(storage)?;
-        let graph = Graph::read(&transaction)?;
+        let kept = RefCell::default();
+        let graph = Graph::read(&transaction, &kept)?;
         let rows = graph.indexes.iter().map(|index| {
             Ok(vec![
                 graph.name(index.label)?.into(),
@@ -286,9 +298,10 @@ impl Database {
         let mut found = Vec::new();
         if !self.inner.check_integrity().map_err(storage)? {
             found.push("the file did not match its checksums and was repaired".to_owned());
+            self.shelf = Shelf::default();
         }
         let transaction = self.inner.begin_read().map_err(storage)?;
-        found.extend(Graph::read(&transaction)?.contradictions()?);
+        found.extend(Graph::read(&transaction, &RefCell::default())?.contradictions()?);
         Ok(found)
     }
 }
