@@ -1,0 +1,41 @@
+[package]
+name = "dugum"
+version = "0.1.0"
+edition = "2024"
+# Oldest Rust this crate supports; scripts/check.sh checks it.
+rust-version = "1.90"
+description = "Embedded graph database that keeps a property graph in one file and answers openCypher queries"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/yenilikci/dugum"
+readme = "README.md"
+# Up to 5 each; categories must be crates.io slugs: https://crates.io/category_slugs
+keywords = ["graph", "database", "embedded", "cypher", "storage"]
+categories = ["database-implementations", "command-line-utilities"]
+# Only these files go into the published crate. The TCK files are too big for it.
+include = ["src/**", "LICENSE-*", "README.md", "CHANGELOG.md"]
+# Remove this line to publish to crates.io.
+publish = false
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+allow_attributes_without_reason = "deny"
+# Noisy on small helpers; add #[must_use] where ignoring a result is a bug.
+must_use_candidate = "allow"
+
+# A smaller, faster program.
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
