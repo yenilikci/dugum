@@ -3,3 +3,9 @@
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Added
+
+- A property graph in one file, with a transaction for each query.
+- openCypher queries, including dates, times, durations and `CALL`.
+- The `dugum` program, which runs queries and checks a file for damage.

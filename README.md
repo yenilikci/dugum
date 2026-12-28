@@ -4,6 +4,64 @@
 
 An embedded graph database: a property graph in one file, asked with openCypher queries. There is no server. Use it as a Rust library or from the command line.
 
+- **One file.** Every query is a transaction. Its changes are on the disk when the call returns, and after an error none of them are.
+- **openCypher.** dugum passes all 3897 scenarios of the [openCypher TCK](https://github.com/opencypher/openCypher/tree/main/tck), counted with every example. The test suite runs them each time.
+- **Tested against power cuts.** A test cuts the power of a simulated disk at every disk operation, also in the middle of a write, and checks that no confirmed transaction is lost.
+
+## Install
+
+```sh
+cargo install --locked --git https://github.com/yenilikci/dugum
+```
+
+As a library, without the command-line program:
+
+```sh
+cargo add dugum --git https://github.com/yenilikci/dugum --no-default-features
+```
+
+## Command line
+
+```sh
+dugum people.db "CREATE (:Person {name: 'Ada'})-[:KNOWS]->(:Person {name: 'Charles'})"
+dugum people.db "MATCH (a:Person)-[:KNOWS]->(b) RETURN a.name, b.name"
+# a.name  b.name
+# 'Ada'   'Charles'
+
+dugum people.db < queries.cypher   # queries with a `;` after each
+dugum people.db --check            # looks for damage
+```
+
+The columns have tabs between them. A file with queries stops at the first error; the queries before it stay done.
+
+## Library
+
+```rust
+use dugum::{Database, Parameters, Value};
+
+let database = Database::open("people.db")?;
+let parameters = Parameters::from([("name".to_owned(), Value::from("Ada"))]);
+let answer = database.run_with(
+    "MATCH (:Person {name: $name})-[:KNOWS]->(friend) RETURN friend.name",
+    &parameters,
+)?;
+for row in &answer.rows {
+    println!("{}", row[0]);
+}
+```
+
+Pass values from outside as parameters, never as part of the text. `Database::add_procedure` lets queries `CALL` your own Rust code.
+
+## Limits
+
+- Properties have no index. A search starts from a label, so `MATCH (p:Person {id: 7})` reads every `Person`.
+- One process can have the file open at a time. In it, any number of threads can read while one writes.
+- The result of a query is kept in memory as a whole.
+- `reduce` and regular expressions (`=~`) are missing; the TCK does not cover them.
+- Very long queries are refused: at most 1000 clauses that read, and expressions nested 100 deep, or 250 deep in all clauses together. Clauses that only add or change data have no limit.
+- The power cuts are simulated. A disk that says it has saved data when it has not can still lose it.
+- There is no network protocol yet.
+
 ## Development
 
 Requires [rustup](https://rustup.rs). The toolchain version comes from `rust-toolchain.toml`.
@@ -20,6 +78,8 @@ On Windows, run the script from Git Bash. See [CONTRIBUTING.md](CONTRIBUTING.md)
 Please report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
 
 ## License
+
+The files in `tests/tck` come from the openCypher project, under the Apache License 2.0. See [their notice](tests/tck/NOTICE).
 
 Licensed under either of
 
