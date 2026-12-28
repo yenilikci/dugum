@@ -2,7 +2,7 @@
 name = "dugum"
 version = "0.1.0"
 edition = "2024"
-# Oldest Rust this crate supports; scripts/check.sh checks it.
+# Oldest Rust this crate supports; scripts/check.sh checks it. redb needs 1.90.
 rust-version = "1.90"
 description = "Embedded graph database that keeps a property graph in one file and answers openCypher queries"
 license = "MIT OR Apache-2.0"
@@ -17,6 +17,9 @@ include = ["src/**", "LICENSE-*", "README.md", "CHANGELOG.md"]
 publish = false
 
 [dependencies]
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+redb = "5.0.1"
+thiserror = "2.0.21"
 
 [lints.rust]
 unsafe_code = "forbid"
