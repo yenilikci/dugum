@@ -318,6 +318,8 @@ fn is_known(value: &Expr, unknown: &[usize]) -> bool {
         Expr::Slot(slot) => !unknown.contains(slot),
         Expr::Property(of, _) | Expr::Negate(of) => is_known(of, unknown),
         Expr::Index(a, b) | Expr::Binary(_, a, b) => is_known(a, unknown) && is_known(b, unknown),
+        // The test computes the value again, so it has to stay the same.
+        Expr::Call(function, _) if function.varies() => false,
         Expr::List(items) | Expr::Call(_, items) => items.iter().all(|i| is_known(i, unknown)),
         _ => false,
     }

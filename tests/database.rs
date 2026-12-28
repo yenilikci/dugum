@@ -418,6 +418,18 @@ fn an_index_never_changes_an_answer() {
 }
 
 #[test]
+fn an_index_does_not_fix_a_random_value() {
+    let database = Database::in_memory().unwrap();
+    database.run("CREATE INDEX FOR (n:N) ON (n.i)").unwrap();
+    database
+        .run("UNWIND range(1, 200) AS i CREATE (:N {i: i % 2})")
+        .unwrap();
+    // Each node gets its own number, so both values are found.
+    let query = "MATCH (n:N) WHERE n.i = toInteger(rand() * 2) RETURN count(DISTINCT n.i)";
+    assert_eq!(ask(&database, query), 2.into());
+}
+
+#[test]
 fn threads_can_share_a_database() {
     let database = Database::in_memory().unwrap();
     database.run("CREATE (:Counter {n: 0})").unwrap();

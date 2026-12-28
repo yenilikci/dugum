@@ -32,6 +32,11 @@ impl Function {
         }
         (self.run)(engine, arguments)
     }
+
+    /// Whether two calls in one query can give different results for the same arguments.
+    pub(crate) fn varies(&self) -> bool {
+        self.name == "rand" || self.name.ends_with(".realtime")
+    }
 }
 
 pub(crate) fn find(name: &str) -> Option<&'static Function> {
