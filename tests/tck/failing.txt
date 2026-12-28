@@ -1,0 +1,2 @@
+# Scenarios of the openCypher TCK that dugum does not pass: 0 of 3897.
+# The test in tests/tck.rs writes this file; the last number counts the examples.

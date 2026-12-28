@@ -1,2 +1,2 @@
 [files]
-extend-exclude = ["CHANGELOG.md", "LICENSE-*"]
+extend-exclude = ["CHANGELOG.md", "LICENSE-*", "tests/tck/**"]
