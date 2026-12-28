@@ -8,7 +8,7 @@ use redb::{
     TableHandle, WriteTransaction,
 };
 
-use crate::codec::{NodeRecord, Properties, RelationshipRecord, index_key};
+use crate::codec::{KeyRange, NodeRecord, Properties, RelationshipRecord, index_key};
 use crate::error::{Error, ErrorKind, Result, failed, storage};
 use crate::value::Value;
 
@@ -629,22 +629,28 @@ impl<'t> Graph<'t> {
             .map_or(Ok(None), |bytes| NodeRecord::property(bytes.value(), property)))
     }
 
-    /// The nodes that can have this value, in the order of their ids. The caller compares
-    /// the values, as different ones can share a key.
+    /// The nodes that an index lists under these keys. The caller compares the values, as
+    /// different ones can share a key.
     pub(crate) fn seek(
         &self,
         label: u32,
         property: u32,
-        value: &Value,
-    ) -> Result<Box<dyn Iterator<Item = Result<u64>> + '_>> {
-        let Some(key) = index_key(value) else {
-            return Ok(Box::new(std::iter::empty()));
+        ranges: Vec<KeyRange>,
+    ) -> Box<dyn Iterator<Item = Result<u64>> + '_> {
+        let entries = move |(first, last): KeyRange| {
+            let range = (label, property, &first[..], 0)..=(label, property, &last[..], u64::MAX);
+            on!(self, index_entries => index_entries.range(range).map_err(storage))
         };
-        let range = (label, property, &key[..], 0)..=(label, property, &key[..], u64::MAX);
-        let entries = on!(self, index_entries => index_entries.range(range).map_err(storage)?);
-        Ok(Box::new(
-            entries.map(|entry| Ok(entry.map_err(storage)?.0.value().3)),
-        ))
+        Box::new(ranges.into_iter().flat_map(move |range| {
+            let (entries, error) = match entries(range) {
+                Ok(entries) => (Some(entries), None),
+                Err(error) => (None, Some(Err(error))),
+            };
+            let ids = entries.into_iter().flatten();
+            error
+                .into_iter()
+                .chain(ids.map(|entry| Ok(entry.map_err(storage)?.0.value().3)))
+        }))
     }
 
     /// Fails if two nodes have the same value, among the keys from `first` to `last`.

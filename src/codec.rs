@@ -103,8 +103,8 @@ const LONGEST_KEY: usize = 64;
 /// The bytes under which an index lists a value, or `None` if it equals nothing. Equal
 /// values have equal keys. Different ones can share a key, so readers compare the values.
 ///
-/// Numbers, strings and most times sort like their keys, up to the length above, so a
-/// search for a range would not need another format.
+/// Values that `<` can compare, except lists, sort like their keys, up to the length
+/// above. [`keys_from`] and [`keys_up_to`] rely on that.
 pub(crate) fn index_key(value: &Value) -> Option<Vec<u8>> {
     let mut key = Vec::new();
     put_key(&mut key, value)?;
@@ -117,6 +117,32 @@ pub(crate) fn index_key(value: &Value) -> Option<Vec<u8>> {
         key.extend_from_slice(&hash.to_be_bytes());
     }
     Some(key)
+}
+
+/// The first and the last key of an index to read.
+pub(crate) type KeyRange = (Vec<u8>, Vec<u8>);
+
+/// The keys of all values that are at least `value`, and maybe of some others. `None` if
+/// there are no such values. Lists do not sort like their keys, so do not ask for them.
+pub(crate) fn keys_from(value: &Value) -> Option<KeyRange> {
+    let mut first = Vec::new();
+    put_key(&mut first, value)?;
+    let after_type = first.first()? + 1;
+    first.truncate(LONGEST_KEY);
+    Some((first, vec![after_type]))
+}
+
+/// Like [`keys_from`], for the values that are at most `value`.
+pub(crate) fn keys_up_to(value: &Value) -> Option<KeyRange> {
+    let mut last = Vec::new();
+    put_key(&mut last, value)?;
+    let of_type = *last.first()?;
+    if last.len() > LONGEST_KEY {
+        last.truncate(LONGEST_KEY);
+        // No hash is greater.
+        last.extend([u8::MAX; 8]);
+    }
+    Some((vec![of_type], last))
 }
 
 fn put_key(key: &mut Vec<u8>, value: &Value) -> Option<()> {
@@ -555,6 +581,14 @@ mod tests {
                     assert!(same_key, "{a} = {b}");
                 } else if !matches!(a, Value::Time(_) | Value::DateTime(_)) {
                     assert!(!same_key, "{a} <> {b}");
+                }
+                let sorted = !matches!(a, Value::List(_));
+                if sorted && a.compare(b).is_some_and(std::cmp::Ordering::is_le) {
+                    let [low, high] = [a, b].map(|v| index_key(v).unwrap());
+                    let (first, last) = keys_up_to(b).unwrap();
+                    assert!(first <= low && low <= last, "{a} <= {b}");
+                    let (first, last) = keys_from(a).unwrap();
+                    assert!(first <= high && high <= last, "{b} >= {a}");
                 }
             }
         }

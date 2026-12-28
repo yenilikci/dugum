@@ -19,7 +19,7 @@ pub(crate) type Row = Vec<Value>;
 
 pub(crate) struct Engine<'t> {
     pub(crate) graph: Graph<'t>,
-    parameters: &'t BTreeMap<String, Value>,
+    pub(crate) parameters: &'t BTreeMap<String, Value>,
     /// When the query started, in nanoseconds since 1970.
     pub(crate) now: i128,
     /// Routes that were already found, by the address of their pattern.

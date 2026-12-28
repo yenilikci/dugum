@@ -327,6 +327,28 @@ fn unique_values_stay_unique() {
     assert_eq!(database.check().unwrap(), [""; 0]);
 }
 
+/// One of each kind, and those that are easy to mix up.
+const VALUES: [&str; 18] = [
+    "1",
+    "1.0",
+    "2",
+    "-0.0",
+    "0",
+    "9007199254740993",
+    "9007199254740992.0",
+    "'1'",
+    "''",
+    "true",
+    "null",
+    "0.0 / 0.0",
+    "[1, 2]",
+    "[1.0, 2]",
+    "[]",
+    "date('2020-01-01')",
+    "datetime('2020-01-01T00:00Z')",
+    "datetime('2020-01-01T01:00+01:00')",
+];
+
 #[test]
 fn an_index_never_changes_an_answer() {
     let [plain, mut indexed] = [(); 2].map(|()| Database::in_memory().unwrap());
@@ -337,28 +359,8 @@ fn an_index_never_changes_an_answer() {
     ] {
         indexed.run(query).unwrap();
     }
-    let values = [
-        "1",
-        "1.0",
-        "2",
-        "-0.0",
-        "0",
-        "9007199254740993",
-        "9007199254740992.0",
-        "'1'",
-        "''",
-        "true",
-        "null",
-        "0.0 / 0.0",
-        "[1, 2]",
-        "[1.0, 2]",
-        "[]",
-        "date('2020-01-01')",
-        "datetime('2020-01-01T00:00Z')",
-        "datetime('2020-01-01T01:00+01:00')",
-    ];
     let long = format!("'{}'", "long".repeat(40));
-    let values: Vec<&str> = values.into_iter().chain([&long[..]]).collect();
+    let values: Vec<&str> = VALUES.into_iter().chain([&long[..]]).collect();
     let both = |query: &str| {
         let [a, b] = [&plain, &indexed].map(|database| match database.run(query) {
             Ok(answer) => {
@@ -394,6 +396,13 @@ fn an_index_never_changes_an_answer() {
                 format!("MATCH (a:A)-[r]->(b:B {{x: {value}}}) RETURN a, r, b"),
                 format!("UNWIND [{value}, {other}] AS v MATCH (n:A {{x: v}}) RETURN n, v"),
                 format!("UNWIND [{value}, 1] AS v OPTIONAL MATCH (n:B {{x: v}}) RETURN n, v"),
+                format!("MATCH (n:A) WHERE n.x < {value} RETURN n"),
+                format!("MATCH (n:A) WHERE {value} <= n.x RETURN n"),
+                format!("MATCH (n:A) WHERE n.x > {value} AND n.x <= {other} RETURN n"),
+                format!("MATCH (n:A) WHERE {value} > n.x >= {other} RETURN n"),
+                format!("MATCH (n:A) WHERE n.x IN [{value}, {other}, 1, 1.0] RETURN n"),
+                format!("MATCH (a:A)-[r]->(b:B) WHERE b.x >= {value} RETURN a, r, b"),
+                format!("UNWIND [{value}, {other}] AS v MATCH (n:A) WHERE n.x < v RETURN n, v"),
             ] {
                 both(&query);
             }
@@ -408,6 +417,16 @@ fn an_index_never_changes_an_answer() {
         "MATCH (a:A {y: 4})-[r:R]->(b) WHERE a.y = b.a RETURN a, b",
         "MATCH (a:A) WHERE EXISTS { MATCH (b:B {x: a.x}) } RETURN a",
         "MATCH (n:A) WHERE n.y = 1 / 0 RETURN n",
+        "MATCH (n:A) WHERE n.y < 1 / 0 RETURN n",
+        "MATCH (n:A) WHERE n.y > 3 AND n.y < 2 RETURN n",
+        "MATCH (n:A) WHERE 2 < n.y < 9 AND n.y <> 4 RETURN n",
+        "MATCH (n:A) WHERE n.y IN [] RETURN n",
+        "MATCH (n:A) WHERE n.y IN null RETURN n",
+        "MATCH (n:A) WHERE n.y IN [null, 3, 3] RETURN n",
+        "MATCH (n:A) WHERE n.y IN range(2, 5) RETURN n",
+        "MATCH (n:A) WHERE 1 IN n.x RETURN n",
+        "MATCH (a:A), (b:B) WHERE a.y < b.a AND b.a IN [a.y + 1, a.y + 2] RETURN a, b",
+        "MATCH (n:A) WHERE n.y IN [3, 4] SET n.y = n.y + 1 RETURN n",
         "MATCH (n:A) WHERE n.y = 1 + null RETURN n",
         "MATCH (n:A {y: 7}) SET n.y = 1000 WITH n MATCH (m:A {y: 1000}) RETURN m",
         "MATCH (n:A {y: 8}) DETACH DELETE n WITH 1 AS one MATCH (m:A {y: 8}) RETURN m",

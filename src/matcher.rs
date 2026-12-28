@@ -1,18 +1,22 @@
 //! Finds the places in the graph where a pattern fits.
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use crate::ast::Operator;
+use crate::codec::{KeyRange, index_key, keys_from, keys_up_to};
 use crate::engine::{Engine, Row};
 use crate::error::Result;
 use crate::eval::wrong_type;
 use crate::plan::{Expr, Pattern, RelationshipPattern};
-use crate::store::{Direction, Hop};
+use crate::store::{Direction, Hop, Index};
 use crate::value::{Node, Path, Relationship, Value};
 
 /// How many nodes are taken to share a value in an index that is not unique.
 // shortcut: a guess, count the values of an index once routes start at the wrong end
 const USUAL_MATCHES: u64 = 10;
+/// Which part of the nodes is taken to be within a range: one in this many.
+const USUAL_RANGE: u64 = 3;
 
 /// The order in which the parts of a pattern are looked up.
 #[derive(Debug)]
@@ -44,10 +48,8 @@ enum Go {
         node: usize,
         label: u32,
         property: u32,
-        /// The place in [`Pattern::tests`] of the comparison with the value.
-        test: usize,
-        /// Whether the value is on the left of the `=`.
-        value_first: bool,
+        /// One with `=` or `IN`, or all that limit a range.
+        conditions: Vec<Condition>,
     },
     /// Follows relationships from one end of `relationship` to the other.
     Expand {
@@ -63,6 +65,18 @@ enum Go {
         relationship: usize,
         types: Option<Vec<u32>>,
     },
+}
+
+/// A comparison of a property with a value that is known before the node.
+#[derive(Debug, Clone, Copy)]
+struct Condition {
+    /// The place in [`Pattern::tests`].
+    test: usize,
+    /// The place in the [`comparisons`] of that test.
+    part: usize,
+    /// As if the property were on the left.
+    operator: Operator,
+    value_first: bool,
 }
 
 impl Engine<'_> {
@@ -261,38 +275,148 @@ impl Engine<'_> {
             return Ok(best);
         }
         let slot = pattern.nodes[node].slot;
-        for (test, (condition, _)) in pattern.tests.iter().enumerate() {
-            let Expr::Binary(Operator::Equal, a, b) = condition else {
+        for index in &self.graph.indexes {
+            if !labels.contains(&index.label) {
                 continue;
-            };
-            for (value_first, property, value) in [(false, a, b), (true, b, a)] {
-                let Expr::Property(owner, name) = &**property else {
-                    continue;
-                };
-                if !matches!(**owner, Expr::Slot(s) if s == slot) || !is_known(value, unknown) {
-                    continue;
-                }
-                let name = self.graph.find_name(name)?;
-                for index in &self.graph.indexes {
-                    let cost = if index.unique { 1 } else { USUAL_MATCHES };
-                    if labels.contains(&index.label)
-                        && Some(index.property) == name
-                        && cost < best.0
-                    {
-                        let go = Go::Seek {
-                            node,
-                            label: index.label,
-                            property: index.property,
-                            test,
-                            value_first,
-                        };
-                        best = (cost, go);
+            }
+            let name = self.graph.name(index.property)?;
+            let mut range = Vec::new();
+            for condition in conditions(pattern, slot, &name, unknown) {
+                let matches = if index.unique { 1 } else { USUAL_MATCHES };
+                let cost = match condition.operator {
+                    Operator::Equal => matches,
+                    Operator::In => matches.saturating_mul(self.list_len(pattern, condition)),
+                    _ => {
+                        range.push(condition);
+                        continue;
                     }
+                };
+                if cost < best.0 {
+                    best = (cost, seek(node, index, vec![condition]));
                 }
+            }
+            let cost = self.graph.label_count(index.label)? / USUAL_RANGE;
+            if !range.is_empty() && cost < best.0 {
+                best = (cost, seek(node, index, range));
             }
         }
         Ok(best)
     }
+
+    /// About how many values an `IN` looks for.
+    fn list_len(&self, pattern: &Pattern, condition: Condition) -> u64 {
+        let len = match value_of(pattern, condition) {
+            Some(Expr::List(items)) => items.len(),
+            Some(Expr::Parameter(name)) => match self.parameters.get(name) {
+                Some(Value::List(items)) => items.len(),
+                _ => 1,
+            },
+            _ => return USUAL_MATCHES,
+        };
+        len as u64
+    }
+
+    /// The keys to read for the conditions of a [`Go::Seek`], or `None` if the index is
+    /// of no use for these values.
+    fn key_ranges(
+        &self,
+        pattern: &Pattern,
+        conditions: &[Condition],
+        row: &mut Row,
+    ) -> Option<Vec<KeyRange>> {
+        let mut range: Option<KeyRange> = None;
+        for condition in conditions {
+            // Without an index an error counts only if there are nodes to test.
+            let value = self.eval(value_of(pattern, *condition)?, row).ok()?;
+            let next = match (condition.operator, &value) {
+                (_, Value::Null) => None,
+                (Operator::Equal, value) => index_key(value).map(|key| (key.clone(), key)),
+                (Operator::In, Value::List(items)) => {
+                    let keys: BTreeSet<_> = items.iter().filter_map(index_key).collect();
+                    return Some(keys.into_iter().map(|key| (key.clone(), key)).collect());
+                }
+                (Operator::In, _) | (_, Value::List(_)) => return None,
+                (Operator::Less | Operator::LessOrEqual, value) => keys_up_to(value),
+                (_, value) => keys_from(value),
+            };
+            let Some((first, last)) = next else {
+                return Some(Vec::new());
+            };
+            range = Some(match range {
+                None => (first, last),
+                Some(old) => (old.0.max(first), old.1.min(last)),
+            });
+        }
+        Some(range.into_iter().filter(|(a, b)| a <= b).collect())
+    }
+}
+
+fn seek(node: usize, index: &Index, conditions: Vec<Condition>) -> Go {
+    Go::Seek {
+        node,
+        label: index.label,
+        property: index.property,
+        conditions,
+    }
+}
+
+/// The comparisons that all have to be true for a test to be true.
+fn comparisons(test: &Expr) -> Vec<(Operator, &Expr, &Expr)> {
+    match test {
+        Expr::Binary(operator, a, b) => vec![(*operator, a, b)],
+        Expr::Comparisons(first, rest) => {
+            let left = std::iter::once(&**first).chain(rest.iter().map(|(_, right)| right));
+            left.zip(rest)
+                .map(|(left, (operator, right))| (*operator, left, right))
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The comparisons of a property for which an index can be of use.
+fn conditions(pattern: &Pattern, slot: usize, name: &str, unknown: &[usize]) -> Vec<Condition> {
+    let is_property = |expr: &Expr| {
+        matches!(expr, Expr::Property(owner, n)
+            if n == name && matches!(**owner, Expr::Slot(s) if s == slot))
+    };
+    let mut found = Vec::new();
+    for (test, (expr, _)) in pattern.tests.iter().enumerate() {
+        for (part, (operator, a, b)) in comparisons(expr).into_iter().enumerate() {
+            let turned = match operator {
+                Operator::Equal => Some(Operator::Equal),
+                Operator::Less => Some(Operator::Greater),
+                Operator::LessOrEqual => Some(Operator::GreaterOrEqual),
+                Operator::Greater => Some(Operator::Less),
+                Operator::GreaterOrEqual => Some(Operator::LessOrEqual),
+                Operator::In => None,
+                _ => continue,
+            };
+            let (operator, value_first) = if is_property(a) && is_known(b, unknown) {
+                (operator, false)
+            } else if let Some(turned) = turned
+                && is_property(b)
+                && is_known(a, unknown)
+            {
+                (turned, true)
+            } else {
+                continue;
+            };
+            found.push(Condition {
+                test,
+                part,
+                operator,
+                value_first,
+            });
+        }
+    }
+    found
+}
+
+/// The side of a condition that is not the property.
+fn value_of(pattern: &Pattern, condition: Condition) -> Option<&Expr> {
+    let (_, a, b) = *comparisons(&pattern.tests[condition.test].0).get(condition.part)?;
+    Some(if condition.value_first { a } else { b })
 }
 
 /// The slots of a pattern that have no value yet.
@@ -393,18 +517,12 @@ impl Search<'_, '_> {
                 node,
                 label,
                 property,
-                test,
-                value_first,
+                conditions,
             } => {
-                let Expr::Binary(_, a, b) = &self.pattern.tests[*test].0 else {
-                    return Ok(true);
-                };
-                let value = if *value_first { a } else { b };
                 let engine = self.engine;
-                let ids = match engine.eval(value, &mut self.row) {
-                    Ok(value) => engine.graph.seek(*label, *property, &value)?,
-                    // Without an index this is an error only if there are nodes to test.
-                    Err(_) => engine.graph.scan(Some(*label))?,
+                let ids = match engine.key_ranges(self.pattern, conditions, &mut self.row) {
+                    Some(ranges) => engine.graph.seek(*label, *property, ranges),
+                    None => engine.graph.scan(Some(*label))?,
                 };
                 self.visit(at, *node, ids)
             }

@@ -69,7 +69,7 @@ A constraint is an index that also refuses a second node with the same value. It
 
 ## Limits
 
-- An index helps with `=` and `{id: 7}` only. `<`, `IN`, `STARTS WITH` and `ORDER BY` read every node with the label.
+- An index helps with `=`, `{id: 7}`, `<`, `<=`, `>`, `>=` and `IN`. `STARTS WITH` and `ORDER BY` read every node with the label.
 - Relationships have no property index.
 - One process can have the file open at a time. In it, any number of threads can read while one writes.
 - The result of a query is kept in memory as a whole.
