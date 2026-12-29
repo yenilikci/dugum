@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use redb::{BackendError, Builder, StorageBackend};
 
 use crate::codec::{NodeRecord, RelationshipRecord};
+use crate::database::Database;
 use crate::error::{Result, storage};
 use crate::store::{Direction, Graph, Index, Snapshot, prepare};
 use crate::value::Value;
@@ -313,4 +314,20 @@ fn a_power_cut_loses_no_confirmed_commit() {
         cuts > 500,
         "only {cuts} cuts: the test no longer covers the commits"
     );
+}
+
+#[test]
+fn a_commit_that_fails_leaves_nothing_in_memory() {
+    let disk = Disk::new(Vec::new(), None);
+    let database = Database::new(open(&disk).unwrap());
+    database.run("CREATE INDEX FOR (n:N) ON (n.i)").unwrap();
+    let create = "UNWIND range(1, 200) AS i CREATE (:N {i: i})";
+    database.run(create).unwrap();
+    let operations = disk.state().operations;
+    disk.state().dies_at = Some(operations);
+    // The query looks up what it changed.
+    let change = "MATCH (n:N {i: 1}) SET n.i = 0 WITH n MATCH (m:N {i: 0}) CREATE (m)-[:R]->(m)";
+    database.run(change).unwrap_err();
+    let count = "MATCH (n:N {i: 0}) RETURN count(n)";
+    assert_eq!(database.run(count).unwrap().rows, [[Value::from(0)]]);
 }

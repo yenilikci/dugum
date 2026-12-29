@@ -623,6 +623,54 @@ fn an_index_that_was_read_before_follows_what_changed_since() {
 }
 
 #[test]
+fn what_a_query_that_adds_relationships_looked_up_follows_later_changes() {
+    let mut database = Database::in_memory().unwrap();
+    database.run("CREATE INDEX FOR (n:N) ON (n.i)").unwrap();
+    // With only a few nodes, a scan is cheaper than the index.
+    database
+        .run("UNWIND [1] + range(10, 200) AS i CREATE (:N {i: i})")
+        .unwrap();
+    let link = "MATCH (a:N {i: 1}) OPTIONAL MATCH (b:N {i: 2}) CREATE (a)-[:R]->(a) \
+        RETURN count(b)";
+    let count = |i: i64| {
+        let query = format!("MATCH (n:N {{i: {i}}}) RETURN count(n)");
+        ask(&database, &query)
+    };
+    for (change, counts) in [
+        ("CREATE (:N {i: 2})", [1, 1]),
+        ("MATCH (n:N {i: 2}) SET n.i = 3", [1, 0]),
+        ("MATCH (n:N {i: 3}) SET n.i = 2", [1, 1]),
+        ("MATCH (n:N {i: 2}) REMOVE n:N", [1, 0]),
+        ("MATCH (n {i: 2}) SET n:N", [1, 1]),
+        ("MATCH (n:N {i: 2}) DELETE n", [1, 0]),
+    ] {
+        let before = count(2);
+        assert_eq!(ask(&database, link), before);
+        database.run(change).unwrap();
+        assert_eq!([1, 2].map(count), counts.map(Value::from), "{change}");
+    }
+    assert_eq!(database.check().unwrap(), Vec::<String>::new());
+}
+
+#[test]
+fn a_query_sees_the_relationships_that_it_adds_and_deletes() {
+    let mut database = Database::in_memory().unwrap();
+    // More than wait in memory at once.
+    let query = "CREATE (a:A)-[:R]->(b:B) WITH a, b \
+        UNWIND range(1, 70000) AS i CREATE (b)-[r:S {i: i}]->(a) \
+        WITH a, b, collect(r) AS all UNWIND all[-10..] AS r DELETE r \
+        WITH DISTINCT a, b MATCH (a)<-[s:S]-(b) RETURN count(s)";
+    assert_eq!(ask(&database, query), 69_990.into());
+    assert_eq!(database.check().unwrap(), Vec::<String>::new());
+    // The value of a new property reads what the row before added.
+    let query = "MATCH (a:A) UNWIND [1, 2, 3] AS i \
+        CREATE (a)-[:T {n: size([(a)-[:T]->() | 1])}]->(:C)";
+    database.run(query).unwrap();
+    let query = "MATCH (:A)-[t:T]->(:C) WITH t.n AS n ORDER BY n RETURN collect(n)";
+    assert_eq!(ask(&database, query).to_string(), "[0, 1, 2]");
+}
+
+#[test]
 fn a_file_can_be_opened_again_after_a_query_that_reads() {
     let folder = Folder::new();
     let path = folder.0.join("graph");
@@ -635,6 +683,34 @@ fn a_file_can_be_opened_again_after_a_query_that_reads() {
             (count + 1).into()
         );
     }
+}
+
+#[test]
+fn a_file_gets_smaller_and_keeps_what_is_in_it() {
+    let folder = Folder::new();
+    let path = folder.0.join("graph");
+    let mut database = Database::open(&path).unwrap();
+    database.run("CREATE INDEX FOR (n:N) ON (n.i)").unwrap();
+    let create = "UNWIND range(1, 5000) AS i CREATE (:N {i: i})-[:R {i: i}]->(:N {i: -i})";
+    database.run(create).unwrap();
+    let delete = "MATCH (n:N) WHERE n.i > 1000 OR n.i < -1000 DETACH DELETE n";
+    database.run(delete).unwrap();
+    let query = "MATCH (a:N)-[r:R]->(b:N) RETURN a.i, r.i, b.i ORDER BY r.i";
+    let rows = database.run(query).unwrap().rows;
+    assert_eq!(rows.len(), 1000);
+    let size = fs::metadata(&path).unwrap().len();
+    database.compact().unwrap();
+    assert!(fs::metadata(&path).unwrap().len() * 3 < size);
+    // Before and after it is opened again, and it still takes new data.
+    for _ in 0..2 {
+        assert_eq!(database.run(query).unwrap().rows, rows);
+        database.run("CREATE (:N {i: 7})").unwrap();
+        assert_eq!(database.check().unwrap(), Vec::<String>::new());
+        drop(database);
+        database = Database::open(&path).unwrap();
+    }
+    let query = "MATCH (n:N {i: 7}) RETURN count(n)";
+    assert_eq!(ask(&database, query), 3.into());
 }
 
 /// A graph with loops, with several relationships between the same nodes, and with nodes
@@ -2081,8 +2157,10 @@ fn the_program_runs_queries_and_checks_files() {
         assert!(errors.contains(words), "{errors}");
     };
 
-    failed("there is no file", program(&[file, "--check".as_ref()], ""));
-    assert!(!path.exists(), "a check never makes a file");
+    for option in ["--check", "--compact"] {
+        failed("there is no file", program(&[file, option.as_ref()], ""));
+        assert!(!path.exists(), "{option} never makes a file");
+    }
     let create = "CREATE (:A {t: 'a\tb'}), (:A {t: 'ş'})";
     assert_eq!(program(&[file, create.as_ref()], ""), ok(""));
     let query = "MATCH (a:A) RETURN a.t AS t,\n1 +\n1 ORDER BY t";
@@ -2101,6 +2179,10 @@ fn the_program_runs_queries_and_checks_files() {
         "{errors}"
     );
     let count = "MATCH (c:C) RETURN count(c)";
+    assert_eq!(program(&[file, count.as_ref()], ""), ok("count(c)\n1\n"));
+    let size = fs::metadata(&path).unwrap().len();
+    assert_eq!(program(&[file, "--compact".as_ref()], ""), ok(""));
+    assert!(fs::metadata(&path).unwrap().len() < size);
     assert_eq!(program(&[file, count.as_ref()], ""), ok("count(c)\n1\n"));
     assert_eq!(program(&[file, "--check".as_ref()], ""), ok(""));
 

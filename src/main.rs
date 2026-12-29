@@ -1,7 +1,7 @@
 //! Runs openCypher queries on a dugum database file
 
 use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -20,6 +20,9 @@ struct Cli {
     /// Look for damage instead of running a query.
     #[arg(long, conflicts_with = "query")]
     check: bool,
+    /// Make the file as small as it gets instead of running a query.
+    #[arg(long, conflicts_with_all = ["query", "check"])]
+    compact: bool,
 }
 
 /// Errors this program reports to the user.
@@ -50,8 +53,15 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), Error> {
+    // Both are for a file that is there, so they never make one.
+    if (cli.check || cli.compact) && !cli.file.exists() {
+        return Err(Error::NoFile(cli.file));
+    }
     if cli.check {
-        return check(cli.file);
+        return check(&cli.file);
+    }
+    if cli.compact {
+        return Ok(Database::open(&cli.file)?.compact()?);
     }
     let database = Database::open(&cli.file)?;
     match cli.query {
@@ -60,11 +70,8 @@ fn run(cli: Cli) -> Result<(), Error> {
     }
 }
 
-fn check(file: PathBuf) -> Result<(), Error> {
-    if !file.exists() {
-        return Err(Error::NoFile(file));
-    }
-    let problems = Database::open(&file)?.check()?;
+fn check(file: &Path) -> Result<(), Error> {
+    let problems = Database::open(file)?.check()?;
     for problem in &problems {
         eprintln!("{problem}");
     }

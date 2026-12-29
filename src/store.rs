@@ -69,12 +69,39 @@ struct WriteTables<'t> {
     name_ids: Table<'t, &'static str, u32>,
     nodes: Table<'t, u64, &'static [u8]>,
     relationships: Table<'t, u64, &'static [u8]>,
-    outgoing: Table<'t, (u64, u32, u64), u64>,
-    incoming: Table<'t, (u64, u32, u64), u64>,
+    links: RefCell<Links<'t>>,
     labels: Table<'t, (u32, u64), ()>,
     label_counts: Table<'t, u32, u64>,
     indexes: Table<'t, (u32, u32), bool>,
     index_entries: Table<'t, EntryKey, ()>,
+}
+
+/// The relationships at each node, by node, type and relationship.
+struct Links<'t> {
+    outgoing: Table<'t, (u64, u32, u64), u64>,
+    incoming: Table<'t, (u64, u32, u64), u64>,
+    /// New ones that are not in the tables yet: start, type, relationship and end.
+    new: Vec<(u64, u32, u64, u64)>,
+}
+
+impl Links<'_> {
+    /// Stores the new ones. That is faster in the order of the keys than one by one.
+    fn store(&mut self) -> Result<()> {
+        self.new.sort_unstable();
+        for (start, kind, id, end) in &self.new {
+            self.outgoing
+                .insert((*start, *kind, *id), *end)
+                .map_err(storage)?;
+        }
+        self.new
+            .sort_unstable_by_key(|(_, kind, id, end)| (*end, *kind, *id));
+        for (start, kind, id, end) in self.new.drain(..) {
+            self.incoming
+                .insert((end, kind, id), start)
+                .map_err(storage)?;
+        }
+        Ok(())
+    }
 }
 
 /// The tables as they were at one moment, open to read.
@@ -122,6 +149,27 @@ macro_rules! on {
         }
     };
 }
+
+/// Like [`on!`], for the tables in [`Links`].
+macro_rules! on_links {
+    ($graph:expr, $table:ident => $use:expr) => {
+        match &$graph.tables {
+            Tables::Read(snapshot) => {
+                let $table = &snapshot.tables.$table;
+                $use
+            }
+            Tables::Write(tables) => {
+                let mut links = tables.links.borrow_mut();
+                links.store()?;
+                let $table = &links.$table;
+                $use
+            }
+        }
+    };
+}
+
+/// How many new relationships wait at most until they are stored in [`Links`].
+const MOST_NEW: usize = 1 << 16;
 
 /// How many bytes the relationships and labels that are kept take at most.
 const MOST_KEPT: usize = 32 << 20;
@@ -238,7 +286,15 @@ impl Kept {
 }
 
 impl Kept {
-    /// Call it when relationships or labels change.
+    /// Call it when relationships change. The indexes only have nodes.
+    fn forget_links(&mut self) {
+        let sought = std::mem::take(&mut self.sought);
+        let sought_keys = self.sought_keys;
+        self.forget();
+        (self.sought, self.sought_keys) = (sought, sought_keys);
+    }
+
+    /// Call it when labels or indexes change, or which nodes there are.
     fn forget(&mut self) {
         *self = Self {
             changed: true,
@@ -346,10 +402,23 @@ impl Shelf {
         }
     }
 
-    /// Commits, and takes from the shelf what the transaction changed.
-    pub(crate) fn commit(&self, transaction: WriteTransaction, kept: &RefCell<Kept>) -> Result<()> {
-        let kept = kept.borrow();
+    /// What a query that writes can use: the keys that were looked up. Call it after the
+    /// transaction has begun, as no other one can commit from then on.
+    pub(crate) fn begin_write(&self) -> Kept {
+        let mut shelved = self.lock();
+        let mut taken = Kept::default();
+        if shelved.commits == 0
+            && let Some(kept) = &mut shelved.kept
         {
+            taken.sought = std::mem::take(&mut kept.sought);
+            taken.sought_keys = std::mem::take(&mut kept.sought_keys);
+        }
+        taken
+    }
+
+    /// Commits, and takes from the shelf what the transaction changed.
+    pub(crate) fn commit(&self, transaction: WriteTransaction, kept: Kept) -> Result<()> {
+        let version = {
             let mut shelved = self.lock();
             shelved.commits += 1;
             // It would also stop the storage from using the space of old data again.
@@ -364,11 +433,18 @@ impl Shelf {
                     shelved.forget_node(*id);
                 }
             }
-        }
+            shelved.version
+        };
         // The lock is free meanwhile, as a commit waits for the disk. If it panics, the
         // count stays up and nothing is shared any more, which is safe.
         let result = transaction.commit().map_err(storage);
-        self.lock().commits -= 1;
+        let mut shelved = self.lock();
+        shelved.commits -= 1;
+        // A change to a node empties it, so what is left is right after the commit.
+        if result.is_ok() && shelved.version == version {
+            let shelved = shelved.kept.get_or_insert_default();
+            (shelved.sought, shelved.sought_keys) = (kept.sought, kept.sought_keys);
+        }
         result
     }
 }
@@ -461,8 +537,11 @@ fn tables_of(transaction: &WriteTransaction) -> Result<WriteTables<'_>> {
         name_ids: transaction.open_table(NAME_IDS).map_err(storage)?,
         nodes: transaction.open_table(NODES).map_err(storage)?,
         relationships: transaction.open_table(RELATIONSHIPS).map_err(storage)?,
-        outgoing: transaction.open_table(OUTGOING).map_err(storage)?,
-        incoming: transaction.open_table(INCOMING).map_err(storage)?,
+        links: RefCell::new(Links {
+            outgoing: transaction.open_table(OUTGOING).map_err(storage)?,
+            incoming: transaction.open_table(INCOMING).map_err(storage)?,
+            new: Vec::new(),
+        }),
         labels: transaction.open_table(LABELS).map_err(storage)?,
         label_counts: transaction.open_table(LABEL_COUNTS).map_err(storage)?,
         indexes: transaction.open_table(INDEXES).map_err(storage)?,
@@ -544,6 +623,7 @@ impl<'t> Graph<'t> {
         let (node, relationship) = (self.next_node, self.next_relationship);
         let changes = std::mem::take(&mut self.label_changes);
         let tables = self.writable()?;
+        tables.links.get_mut().store()?;
         tables.meta.insert("next_node", node).map_err(storage)?;
         tables
             .meta
@@ -1000,7 +1080,7 @@ impl<'t> Graph<'t> {
         // Those that start at the node come first, as `Nearby` needs them.
         if direction != Direction::Incoming {
             for range in ranges.iter().cloned() {
-                for entry in on!(self, outgoing => outgoing.range(range).map_err(storage)?) {
+                on_links!(self, outgoing => for entry in outgoing.range(range).map_err(storage)? {
                     let (key, other) = entry.map_err(storage)?;
                     let (relationship, to) = (key.value().2, other.value());
                     hops.push(Hop {
@@ -1009,12 +1089,12 @@ impl<'t> Graph<'t> {
                         end: to,
                         to,
                     });
-                }
+                });
             }
         }
         if direction != Direction::Outgoing {
             for range in ranges {
-                for entry in on!(self, incoming => incoming.range(range).map_err(storage)?) {
+                on_links!(self, incoming => for entry in incoming.range(range).map_err(storage)? {
                     let (key, other) = entry.map_err(storage)?;
                     let (relationship, to) = (key.value().2, other.value());
                     // A loop is in both tables, but it is one relationship.
@@ -1026,7 +1106,7 @@ impl<'t> Graph<'t> {
                             to,
                         });
                     }
-                }
+                });
             }
         }
         Ok(hops)
@@ -1106,19 +1186,16 @@ impl<'t> Graph<'t> {
         let id = self.next_relationship;
         self.next_relationship += 1;
         self.put_relationship(id, record)?;
-        self.kept.borrow_mut().forget();
+        self.kept.borrow_mut().forget_links();
         let RelationshipRecord {
             kind, start, end, ..
         } = *record;
         let tables = self.writable()?;
-        tables
-            .outgoing
-            .insert((start, kind, id), end)
-            .map_err(storage)?;
-        tables
-            .incoming
-            .insert((end, kind, id), start)
-            .map_err(storage)?;
+        let links = tables.links.get_mut();
+        links.new.push((start, kind, id, end));
+        if links.new.len() >= MOST_NEW {
+            links.store()?;
+        }
         Ok(id)
     }
 
@@ -1140,11 +1217,13 @@ impl<'t> Graph<'t> {
         else {
             return Ok(());
         };
-        self.kept.borrow_mut().forget();
+        self.kept.borrow_mut().forget_links();
         let tables = self.writable()?;
         tables.relationships.remove(id).map_err(storage)?;
-        tables.outgoing.remove((start, kind, id)).map_err(storage)?;
-        tables.incoming.remove((end, kind, id)).map_err(storage)?;
+        let links = tables.links.get_mut();
+        links.store()?;
+        links.outgoing.remove((start, kind, id)).map_err(storage)?;
+        links.incoming.remove((end, kind, id)).map_err(storage)?;
         Ok(())
     }
 
@@ -1395,17 +1474,17 @@ impl<'t> Graph<'t> {
                     found.push(format!("relationship {id} has no node {node}"));
                 }
             }
-            let out = on!(self, outgoing => outgoing
+            let out = on_links!(self, outgoing => outgoing
                 .get((start, kind, id)).map_err(storage)?.map(|v| v.value()));
-            let into = on!(self, incoming => incoming
+            let into = on_links!(self, incoming => incoming
                 .get((end, kind, id)).map_err(storage)?.map(|v| v.value()));
             if out != Some(end) || into != Some(start) {
                 found.push(format!("relationship {id} is missing from a node's list"));
             }
         }
         let listed = [
-            on!(self, outgoing => outgoing.len().map_err(storage)?),
-            on!(self, incoming => incoming.len().map_err(storage)?),
+            on_links!(self, outgoing => outgoing.len().map_err(storage)?),
+            on_links!(self, incoming => incoming.len().map_err(storage)?),
         ];
         if listed != [relationships; 2] {
             found.push("a node lists a relationship that does not exist".into());

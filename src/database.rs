@@ -7,6 +7,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
+use redb::CompactionMode;
+
 use crate::ast::{IndexChange, Statement};
 use crate::engine::Engine;
 use crate::error::{Error, ErrorKind, QueryError, Result, failed, storage};
@@ -83,12 +85,17 @@ impl Database {
             prepare(&inner)?;
             Ok(inner)
         })?;
-        Ok(Self {
+        Ok(Self::new(inner))
+    }
+
+    /// `inner` has to be prepared.
+    pub(crate) fn new(inner: redb::Database) -> Self {
+        Self {
             inner,
             procedures: Procedures::new(),
             shelf: Shelf::default(),
             plans: Mutex::default(),
-        })
+        }
     }
 
     /// Makes a database that only exists in memory.
@@ -102,12 +109,7 @@ impl Database {
             .create_with_backend(backend)
             .map_err(storage)?;
         prepare(&inner)?;
-        Ok(Self {
-            inner,
-            procedures: Procedures::new(),
-            shelf: Shelf::default(),
-            plans: Mutex::default(),
-        })
+        Ok(Self::new(inner))
     }
 
     /// Runs a query without parameters.
@@ -200,10 +202,10 @@ impl Database {
         }
         let rows = if plan.writes {
             let transaction = self.inner.begin_write().map_err(storage)?;
-            let kept = RefCell::default();
+            let kept = RefCell::new(self.shelf.begin_write());
             let rows = Engine::new(Graph::write(&transaction, &kept)?, parameters, plan.number)
                 .run(plan)?;
-            self.shelf.commit(transaction, &kept)?;
+            self.shelf.commit(transaction, kept.into_inner())?;
             rows
         } else {
             let (snapshot, kept) = self.shelf.begin_read(&self.inner)?;
@@ -263,7 +265,7 @@ impl Database {
             }
         }
         graph.finish()?;
-        self.shelf.commit(transaction, &kept)?;
+        self.shelf.commit(transaction, kept.into_inner())?;
         Ok(Answer::default())
     }
 
@@ -333,6 +335,25 @@ impl Database {
     /// cannot go on.
     pub fn check(&mut self) -> Result<Vec<String>> {
         no_panic(|| self.find_problems())
+    }
+
+    /// Makes the file as small as it gets. A file grows in large steps, and the space of
+    /// what was deleted stays in it, so this pays off after loading or deleting a lot.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file cannot be read or written. The data stays as it was then.
+    pub fn compact(&mut self) -> Result<()> {
+        // The snapshot on it would count as a query that still runs.
+        self.shelf = Shelf::default();
+        no_panic(|| {
+            while self
+                .inner
+                .compact(CompactionMode::Maximum)
+                .map_err(storage)?
+            {}
+            Ok(())
+        })
     }
 
     fn find_problems(&mut self) -> Result<Vec<String>> {

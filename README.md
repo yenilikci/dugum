@@ -32,6 +32,7 @@ dugum people.db "MATCH (a:Person)-[:KNOWS]->(b) RETURN a.name, b.name"
 
 dugum people.db < queries.cypher   # queries with a `;` after each
 dugum people.db --check            # looks for damage
+dugum people.db --compact          # makes the file smaller
 ```
 
 The columns have tabs between them. A file with queries stops at the first error; the queries before it stay done.
@@ -72,6 +73,7 @@ A constraint is an index that also refuses a second node with the same value. It
 - An index helps with `=`, `{id: 7}`, `<`, `<=`, `>`, `>=` and `IN`. `STARTS WITH` and `ORDER BY` read every node with the label.
 - Relationships have no property index.
 - One process can have the file open at a time. In it, any number of threads can read while one writes.
+- The file grows in large steps and keeps the space of what was deleted. `--compact` or `Database::compact` gives it back.
 - The result of a query is kept in memory as a whole.
 - An open database keeps some of what it has read in memory: up to about 32 MB of relationships and labels, as much of nodes, and up to 65,536 values that were looked up in an index. Queries that run at the same time do not share it. A query that creates or deletes something, or changes labels, empties it; one that sets a property takes out only that node and what was looked up in an index.
 - `reduce` and regular expressions (`=~`) are missing; the TCK does not cover them.
