@@ -33,9 +33,22 @@ dugum people.db "MATCH (a:Person)-[:KNOWS]->(b) RETURN a.name, b.name"
 dugum people.db < queries.cypher   # queries with a `;` after each
 dugum people.db --check            # looks for damage
 dugum people.db --compact          # makes the file smaller
+dugum backup people.db copy.db     # copies the database into a new file
 ```
 
 The columns have tabs between them. A file with queries stops at the first error; the queries before it stay done.
+
+A copy is a database like any other. To go back to it, use it in place of the first file. The program cannot copy a file that another process has open, such as `dugum serve`; a program that uses the library can copy its own database at any time with `Database::back_up`.
+
+### CSV
+
+```sh
+dugum import people.db people.csv 'CREATE (:Person {name: row.name, born: toInteger(row.born)})'
+dugum import people.db knows.csv 'MATCH (a:Person {name: row.from}), (b:Person {name: row.to}) CREATE (a)-[:KNOWS]->(b)'
+dugum people.db "MATCH (p:Person) RETURN p.name AS name, p.born AS born" --csv > people.csv
+```
+
+The first line of the file names the columns. The query runs once for each other line, and `row` has its values: always text, or null where there is nothing between the separators. Either all rows are imported or none. `--separator` takes another character, or `tab`, and `-` reads from the input. Before you import relationships, make an index for what the query looks up.
 
 ## In the browser
 
@@ -49,7 +62,7 @@ The page has an editor with suggestions from your data, and shows each result as
 - Only this computer can reach it, and other web pages cannot. There is no login: whoever uses this computer can read and change the data while it runs.
 - A query stops after 30 seconds, or after `--timeout`, and when it keeps more than 2,000,000 rows. There is no button to stop it earlier.
 - The table shows the first 5,000 rows and the graph the first 1,500 nodes, or fewer if the settings say so. The page says so when there are more.
-- `--port` chooses another port. For a database with the name `serve`, write `./serve`.
+- `--port` chooses another port. For a database with the name `serve`, `backup` or `import`, write `./serve`.
 
 The page is part of the program. The library does not contain it.
 

@@ -8,8 +8,8 @@ use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use redb::{
-    ReadOnlyTable, ReadableDatabase, ReadableTable, ReadableTableMetadata, Table, TableDefinition,
-    TableHandle, WriteTransaction,
+    Key, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
+    Table, TableDefinition, TableHandle, WriteTransaction,
 };
 
 use crate::codec::{KeyRange, NodeRecord, Properties, RelationshipRecord, index_key};
@@ -536,6 +536,38 @@ pub(crate) fn prepare(database: &redb::Database) -> Result<()> {
         .insert("format", FORMAT)
         .map_err(storage)?;
     transaction.commit().map_err(storage)
+}
+
+/// Copies everything into a new file that has no tables yet. Meanwhile others can read and
+/// write; the copy has the graph as it was at the start.
+pub(crate) fn copy(from: &redb::Database, to: &redb::Database) -> Result<()> {
+    fn table<K: Key + 'static, V: redb::Value + 'static>(
+        from: &ReadTransaction,
+        to: &WriteTransaction,
+        table: TableDefinition<'static, K, V>,
+    ) -> Result<()> {
+        let from = from.open_table(table).map_err(storage)?;
+        let mut to = to.open_table(table).map_err(storage)?;
+        for entry in from.iter().map_err(storage)? {
+            let (key, value) = entry.map_err(storage)?;
+            to.insert(key.value(), value.value()).map_err(storage)?;
+        }
+        Ok(())
+    }
+    let from = from.begin_read().map_err(storage)?;
+    let to = to.begin_write().map_err(storage)?;
+    table(&from, &to, META)?;
+    table(&from, &to, NAMES)?;
+    table(&from, &to, NAME_IDS)?;
+    table(&from, &to, NODES)?;
+    table(&from, &to, RELATIONSHIPS)?;
+    table(&from, &to, OUTGOING)?;
+    table(&from, &to, INCOMING)?;
+    table(&from, &to, LABELS)?;
+    table(&from, &to, LABEL_COUNTS)?;
+    table(&from, &to, INDEXES)?;
+    table(&from, &to, INDEX_ENTRIES)?;
+    to.commit().map_err(storage)
 }
 
 fn tables_of(transaction: &WriteTransaction) -> Result<WriteTables<'_>> {

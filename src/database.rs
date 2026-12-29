@@ -18,7 +18,7 @@ use crate::limits::{Limits, Watch};
 use crate::parser::parse;
 use crate::plan::{Plan, Procedures, plan};
 use crate::procedure::Procedure;
-use crate::store::{Graph, Index, Kept, Shelf, Snapshot, prepare};
+use crate::store::{Graph, Index, Kept, Shelf, Snapshot, copy, prepare};
 use crate::value::Value;
 
 /// Queries with at most this many tokens cannot be nested deep enough to need much of
@@ -73,7 +73,8 @@ impl Database {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         if !path.try_exists().map_err(storage)? {
-            create(path)?;
+            // If the file appeared meanwhile, it is the one to open.
+            make_file(path, prepare)?;
         }
         let inner = no_panic(|| {
             let inner = redb::Database::open(path).map_err(|error| match error {
@@ -400,6 +401,46 @@ impl Database {
         })
     }
 
+    /// Copies the graph, as it is now, into a new file. Others can read and write meanwhile.
+    ///
+    /// The copy is a database like any other: to go back to it, open it, or put it in the
+    /// place of the first file while no program has that open. A power cut never leaves a
+    /// part of a copy at `path`.
+    ///
+    /// ```
+    /// use dugum::Database;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let folder = std::env::temp_dir().join(format!("dugum-doc-{}", std::process::id()));
+    /// # std::fs::create_dir(&folder)?;
+    /// # let path = folder.join("backup.db");
+    /// let database = Database::in_memory()?;
+    /// database.run("CREATE (:Person {name: 'Ada'})")?;
+    /// database.back_up(&path)?;
+    /// let copy = Database::open(&path)?;
+    /// assert_eq!(copy.run("MATCH (p) RETURN p.name")?.rows, [["Ada".into()]]);
+    /// # drop(copy);
+    /// # std::fs::remove_dir_all(folder)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is already a file at `path`, or if one of the files cannot be read or
+    /// written.
+    pub fn back_up(&self, path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref();
+        let is_new = !path.try_exists().map_err(storage)?
+            && no_panic(|| make_file(path, |new| copy(&self.inner, new)))?;
+        if is_new {
+            Ok(())
+        } else {
+            let problem = format!("there is already a file {}", path.display());
+            Err(storage(std::io::Error::new(Io::AlreadyExists, problem)))
+        }
+    }
+
     fn find_problems(&mut self) -> Result<Vec<String>> {
         let mut found = Vec::new();
         self.shelf = Shelf::default();
@@ -584,22 +625,22 @@ fn no_panic<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
         .unwrap_or_else(|_| Err(Error::Damaged("the storage cannot read it".into())))
 }
 
-/// Makes a new file under another name first, so that a power cut never leaves a
-/// half-made file at `path`.
-fn create(path: &Path) -> Result<()> {
+/// Makes and fills a new file under another name first, so that a power cut never leaves a
+/// half-made file at `path`. Returns false if another file appeared there meanwhile.
+fn make_file(path: &Path, fill: impl FnOnce(&redb::Database) -> Result<()>) -> Result<bool> {
     let mut name = path.file_name().unwrap_or_default().to_owned();
     name.push(format!(".new-{}", std::process::id()));
     let new = path.with_file_name(name);
     let result = redb::Database::create(&new)
         .map_err(storage)
-        .and_then(|database| prepare(&database))
+        .and_then(|database| fill(&database))
         .and_then(|()| {
             // Unlike a rename, a link never replaces a file that appeared meanwhile.
             match fs::hard_link(&new, path) {
-                Err(error) if error.kind() == Io::AlreadyExists => Ok(()),
+                Err(error) if error.kind() == Io::AlreadyExists => Ok(false),
                 // Some file systems, such as exFAT, have no links.
-                Err(_) => fs::rename(&new, path).map_err(storage),
-                Ok(()) => Ok(()),
+                Err(_) => fs::rename(&new, path).map(|()| true).map_err(storage),
+                Ok(()) => Ok(true),
             }
         });
     // After a rename there is nothing left to remove.

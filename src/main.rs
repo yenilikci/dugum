@@ -1,14 +1,16 @@
 //! Runs openCypher queries on a dugum database file
 
+mod csv;
 mod serve;
 
-use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
+use std::fs::File;
+use std::io::{self, BufRead, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
-use dugum::{Answer, Database};
+use dugum::{Answer, Database, Parameters, QueryError, Value};
 
 /// Runs openCypher queries on a database in one file
 ///
@@ -34,6 +36,9 @@ struct Cli {
     /// Make the file as small as it gets instead of running a query.
     #[arg(long, conflicts_with_all = ["query", "check"])]
     compact: bool,
+    /// Show the rows as CSV.
+    #[arg(long, conflicts_with_all = ["check", "compact"])]
+    csv: bool,
 }
 
 #[derive(clap::Subcommand)]
@@ -52,6 +57,44 @@ enum Command {
         #[arg(long, value_name = "SECONDS", default_value_t = 30)]
         timeout: u64,
     },
+    /// Copy a database into a new file
+    ///
+    /// The copy is a database like any other. To go back to it, use it in place of the first
+    /// file.
+    Backup {
+        /// The database.
+        file: PathBuf,
+        /// The new file. It must not be there yet.
+        to: PathBuf,
+    },
+    /// Run a query for each row of a CSV file
+    ///
+    /// In the query, `row` has the values by the names in the first line of the file. All of
+    /// them are text, or null where there is nothing between the separators. Either all rows
+    /// are imported or none.
+    #[command(
+        after_help = "Example:\n  dugum import people.db people.csv \\\n    'CREATE (:Person {name: row.name, born: toInteger(row.born)})'"
+    )]
+    Import {
+        /// The database. A new one is made if there is none.
+        file: PathBuf,
+        /// The CSV file, or `-` for the input.
+        csv: PathBuf,
+        /// The query.
+        query: String,
+        /// What is between two values: one character, or `tab`.
+        #[arg(long, default_value = ",", value_parser = separator)]
+        separator: u8,
+    },
+}
+
+fn separator(text: &str) -> Result<u8, &'static str> {
+    match text.as_bytes() {
+        b"tab" => Ok(b'\t'),
+        [b'"' | b'\n' | b'\r'] => Err("this character has another meaning in CSV"),
+        [byte] if byte.is_ascii() => Ok(*byte),
+        _ => Err("use one ASCII character, or `tab`"),
+    }
 }
 
 /// Errors this program reports to the user.
@@ -61,6 +104,14 @@ enum Error {
     Database(#[from] dugum::Error),
     #[error("there is no file {}", .0.display())]
     NoFile(PathBuf),
+    #[error("there is already a file {}", .0.display())]
+    Exists(PathBuf),
+    #[error("could not open {file}: {1}", file = .0.display())]
+    Open(PathBuf, io::Error),
+    #[error("{file}, {1}", file = .0.display())]
+    Csv(PathBuf, csv::Mistake),
+    #[error("{file}, line {1}: {2}; nothing was imported", file = .0.display())]
+    Row(PathBuf, usize, dugum::Error),
     #[error("the database has {0} problems")]
     Unhealthy(usize),
     #[error("could not read the queries: {0}")]
@@ -84,19 +135,23 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), Error> {
-    let file = match (cli.command, cli.file) {
-        (
-            Some(Command::Serve {
+    if let Some(command) = cli.command {
+        return match command {
+            Command::Serve {
                 file,
                 port,
                 timeout,
-            }),
-            _,
-        ) => {
-            return serve(&file, port, Duration::from_secs(timeout));
-        }
-        (None, file) => file.unwrap_or_default(),
-    };
+            } => serve(&file, port, Duration::from_secs(timeout)),
+            Command::Backup { file, to } => back_up(&file, &to),
+            Command::Import {
+                file,
+                csv,
+                query,
+                separator,
+            } => import(&file, &csv, &query, separator),
+        };
+    }
+    let file = cli.file.unwrap_or_default();
     // Both are for a file that is there, so they never make one.
     if (cli.check || cli.compact) && !file.exists() {
         return Err(Error::NoFile(file));
@@ -109,8 +164,8 @@ fn run(cli: Cli) -> Result<(), Error> {
     }
     let database = Database::open(&file)?;
     match cli.query {
-        Some(query) => show(&database.run(&query)?),
-        None => run_input(&database),
+        Some(query) => show(&database.run(&query)?, cli.csv),
+        None => run_input(&database, cli.csv),
     }
 }
 
@@ -121,6 +176,52 @@ fn serve(file: &Path, port: u16, time: Duration) -> Result<(), Error> {
     println!("Press Ctrl-C to stop.");
     let name = file.file_name().unwrap_or_default().to_string_lossy();
     serve::serve(&database, &listener, address.port(), &name, time);
+    Ok(())
+}
+
+fn back_up(file: &Path, to: &Path) -> Result<(), Error> {
+    if !file.exists() {
+        return Err(Error::NoFile(file.to_owned()));
+    }
+    if to.exists() {
+        return Err(Error::Exists(to.to_owned()));
+    }
+    Ok(Database::open(file)?.back_up(to)?)
+}
+
+fn import(file: &Path, csv: &Path, query: &str, separator: u8) -> Result<(), Error> {
+    // Before the database, as a mistake in the name should not make a new one.
+    let input: Box<dyn BufRead> = if csv == Path::new("-") {
+        Box::new(io::stdin().lock())
+    } else {
+        let input = File::open(csv).map_err(|error| Error::Open(csv.to_owned(), error))?;
+        Box::new(io::BufReader::new(input))
+    };
+    let mistake = |mistake| Error::Csv(csv.to_owned(), mistake);
+    let mut rows = csv::Rows::new(input, separator).map_err(mistake)?;
+    let database = Database::open(file)?;
+    let mut transaction = database.begin()?;
+    let query = format!("WITH $row AS row\n{query}");
+    let mut parameters = Parameters::new();
+    let mut count = 0_usize;
+    while let Some((line, values)) = rows.next().map_err(mistake)? {
+        let row = rows.names.iter().cloned().zip(values).collect();
+        parameters.insert("row".to_owned(), Value::Map(row));
+        if let Err(mut error) = transaction.run_with(&query, &parameters) {
+            // The first line of the query is not from the user.
+            if let dugum::Error::Query(QueryError {
+                position: Some((line, _)),
+                ..
+            }) = &mut error
+            {
+                *line -= 1;
+            }
+            return Err(Error::Row(csv.to_owned(), line, error));
+        }
+        count += 1;
+    }
+    transaction.commit()?;
+    println!("Imported {count} rows");
     Ok(())
 }
 
@@ -138,7 +239,7 @@ fn check(file: &Path) -> Result<(), Error> {
 
 /// Runs each query as soon as its `;` is read. An error ends the program, unless
 /// somebody is typing.
-fn run_input(database: &Database) -> Result<(), Error> {
+fn run_input(database: &Database, as_csv: bool) -> Result<(), Error> {
     let typing = io::stdin().is_terminal();
     let mut waiting = String::new();
     for line in io::stdin().lock().lines() {
@@ -148,14 +249,14 @@ fn run_input(database: &Database) -> Result<(), Error> {
             let query: String = waiting.drain(..end).collect();
             match database.run(&query) {
                 Err(error) if typing => eprintln!("error: {error}"),
-                answer => show(&answer?)?,
+                answer => show(&answer?, as_csv)?,
             }
         }
     }
     if waiting.trim().is_empty() {
         Ok(())
     } else {
-        show(&database.run(&waiting)?)
+        show(&database.run(&waiting)?, as_csv)
     }
 }
 
@@ -185,9 +286,15 @@ fn end_of_query(text: &str) -> Option<usize> {
     }
 }
 
-fn show(answer: &Answer) -> Result<(), Error> {
+fn show(answer: &Answer, as_csv: bool) -> Result<(), Error> {
     if answer.columns.is_empty() {
         return Ok(());
+    }
+    if as_csv {
+        let mut out = io::BufWriter::new(io::stdout().lock());
+        return csv::write(&mut out, answer, b',')
+            .and_then(|()| out.flush())
+            .map_err(Error::Show);
     }
     // A column is named after its text in the query, which can have line breaks.
     let names: Vec<_> = answer

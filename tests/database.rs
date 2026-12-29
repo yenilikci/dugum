@@ -719,6 +719,54 @@ fn a_file_gets_smaller_and_keeps_what_is_in_it() {
     assert_eq!(ask(&database, query), 3.into());
 }
 
+#[test]
+fn a_backup_has_the_graph_of_one_moment_while_others_write() {
+    let folder = Folder::new();
+    let database = Database::open(folder.0.join("graph.db")).unwrap();
+    let index = "CREATE CONSTRAINT FOR (n:N) REQUIRE (n.i) IS UNIQUE";
+    database.run(index).unwrap();
+    let create = "UNWIND range(1, 5000) AS i CREATE (:N {i: i})-[:R {i: i}]->(:M {i: -i})";
+    database.run(create).unwrap();
+    // This one never ends before the backup does.
+    let mut open = database.begin().unwrap();
+    open.run("CREATE (:N {i: 0})").unwrap();
+    let to = folder.0.join("backup.db");
+    database.back_up(&to).unwrap();
+    open.commit().unwrap();
+    thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            for _ in 0..20 {
+                database.run("CREATE (:Pair)-[:R]->(:Pair)").unwrap();
+            }
+        });
+        for i in 0..3 {
+            let path = folder.0.join(format!("{i}.db"));
+            database.back_up(&path).unwrap();
+            let mut copy = Database::open(&path).unwrap();
+            assert_eq!(copy.check().unwrap(), Vec::<String>::new());
+            let pairs = ask(&copy, "MATCH (p:Pair) RETURN count(p) % 2");
+            assert_eq!(pairs, 0.into());
+        }
+        writer.join().unwrap();
+    });
+
+    let mut copy = Database::open(&to).unwrap();
+    assert_eq!(copy.check().unwrap(), Vec::<String>::new());
+    let query = "MATCH (a:N)-[r:R]->(b) RETURN a.i, r.i, b.i ORDER BY r.i";
+    assert_eq!(copy.run(query).unwrap(), database.run(query).unwrap());
+    assert_eq!(ask(&copy, "MATCH (n:N) RETURN count(n)"), 5000.into());
+    let (kind, _) = refusal(&copy, "CREATE (:N {i: 7})");
+    assert_eq!(kind, ErrorKind::ConstraintVerificationFailed);
+
+    // It replaces nothing and leaves nothing behind.
+    let before = fs::read(&to).unwrap();
+    let error = database.back_up(&to).unwrap_err().to_string();
+    assert!(error.contains("there is already a file"), "{error}");
+    assert_eq!(fs::read(&to).unwrap(), before);
+    assert!(database.back_up(folder.0.join("no/backup.db")).is_err());
+    assert_eq!(folder.files().len(), 5);
+}
+
 /// A graph with loops, with several relationships between the same nodes, and with nodes
 /// that have different labels, no label or no property.
 fn tangled_graph(seed: u64) -> Database {
@@ -2644,4 +2692,80 @@ fn a_query_stops_when_it_keeps_too_many_rows() {
     limits.rows = Some(1);
     let answer = database.run_within(limits, "MATCH (n:N) RETURN sum(n.i)", &Parameters::new());
     assert_eq!(answer.unwrap().rows, [[Value::from(5050)]]);
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn the_program_makes_backups() {
+    let folder = Folder::new();
+    let [path, to] = ["graph.db", "backup.db"].map(|name| folder.0.join(name));
+    let [file, copy] = [&path, &to].map(|path| path.as_os_str());
+    let backup = || program(&["backup".as_ref(), file, copy], "");
+    let (good, _, errors) = backup();
+    assert!(!good && errors.contains("there is no file"), "{errors}");
+    assert_eq!(folder.files(), Vec::<String>::new());
+
+    let ok = |shown: &str| (true, shown.to_owned(), String::new());
+    assert_eq!(program(&[file, "CREATE (:A)".as_ref()], ""), ok(""));
+    assert_eq!(backup(), ok(""));
+    let count = "MATCH (a:A) RETURN count(a) AS n";
+    assert_eq!(program(&[copy, count.as_ref()], ""), ok("n\n1\n"));
+    let (good, _, errors) = backup();
+    assert!(!good && errors.contains("already a file"), "{errors}");
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn the_program_reads_and_writes_csv() {
+    let folder = Folder::new();
+    let [path, people] = ["graph.db", "people.csv"].map(|name| folder.0.join(name));
+    let [file, csv] = [&path, &people].map(|path| path.as_os_str());
+    let import = |csv, query: &str, more: &[&str], input: &str| {
+        let mut arguments = vec!["import".as_ref(), file, csv, query.as_ref()];
+        arguments.extend(more.iter().map(std::ffi::OsStr::new));
+        program(&arguments, input)
+    };
+    let failed = |words: &str, (good, shown, errors): (bool, String, String)| {
+        assert!(!good && shown.is_empty(), "{shown}");
+        assert!(errors.contains(words), "{errors}");
+    };
+    let ok = |shown: &str| (true, shown.to_owned(), String::new());
+    let create = "CREATE (:Person {name: row.name, born: toInteger(row.born)})";
+    failed("could not open", import(csv, create, &[], ""));
+    assert!(!path.exists());
+
+    let text = "name,born\n\"Ada \"\"A\"\", L\",1815\nCharles,\n";
+    fs::write(&people, text).unwrap();
+    assert_eq!(import(csv, create, &[], ""), ok("Imported 2 rows\n"));
+    let query = "MATCH (p:Person) RETURN p.name AS name, p.born AS born ORDER BY name";
+    let export = || program(&[file, query.as_ref(), "--csv".as_ref()], "");
+    assert_eq!(export(), ok(text));
+
+    // From the input, with another separator.
+    let set = "MATCH (p:Person {name: row.who}) SET p.born = toInteger(row.year)";
+    let input = "who\tyear\nCharles\t1791\n";
+    let answer = import("-".as_ref(), set, &["--separator", "tab"], input);
+    assert_eq!(answer, ok("Imported 1 rows\n"));
+    let all = text.replace("Charles,", "Charles,1791");
+    assert_eq!(export(), ok(&all));
+
+    // Either all rows or none.
+    let input = "name,born\nGrace,1906\nAlan,1912\n";
+    let wrong =
+        "CREATE (:Person {name: row.name})\nWITH row RETURN 1 / (toInteger(row.born) - 1912)";
+    let answer = import("-".as_ref(), wrong, &[], input);
+    failed("-, line 3: ", answer);
+    let input = "name,born\nGrace,1906\nAlan\n";
+    failed(
+        "-, line 3: it has 1 values",
+        import("-".as_ref(), create, &[], input),
+    );
+    // The place of a mistake is the one in the query of the user.
+    let answer = import("-".as_ref(), "RETURN 1,\n  x", &[], input);
+    failed("at line 2, column 3", answer);
+    assert_eq!(export(), ok(&all));
+    for separator in ["\"", "ab", "ş"] {
+        let answer = import(csv, create, &["--separator", separator], "");
+        failed("--separator", answer);
+    }
 }
