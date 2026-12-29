@@ -37,6 +37,7 @@ mod error;
 mod eval;
 mod functions;
 mod lexer;
+mod limits;
 mod matcher;
 mod parser;
 mod plan;
@@ -47,5 +48,6 @@ mod value;
 
 pub use database::{Answer, Database, Parameters, Transaction};
 pub use error::{Error, ErrorKind, QueryError};
+pub use limits::Limits;
 pub use temporal::{Date, DateTime, Duration, LocalDateTime, LocalTime, Time};
 pub use value::{Node, Path, Relationship, Value};

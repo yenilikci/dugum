@@ -14,6 +14,7 @@ use crate::ast::{IndexChange, Statement};
 use crate::engine::{Engine, Row, clock};
 use crate::error::{Error, ErrorKind, QueryError, Result, failed, storage};
 use crate::lexer::{Spot, tokens};
+use crate::limits::{Limits, Watch};
 use crate::parser::parse;
 use crate::plan::{Plan, Procedures, plan};
 use crate::procedure::Procedure;
@@ -130,7 +131,37 @@ impl Database {
     /// Fails if the query is wrong, if the data does not allow it, or if the file
     /// cannot be read or written.
     pub fn run_with(&self, query: &str, parameters: &Parameters) -> Result<Answer> {
-        self.run_in(None, query, parameters)
+        self.run_in(None, query, parameters, Limits::default())
+    }
+
+    /// Like [`Self::run_with`], but stops the query if it needs more than `limits` allow.
+    /// None of its changes are kept then. For queries from people who do not know how much
+    /// they ask for.
+    ///
+    /// ```
+    /// use dugum::{Database, Limits, Parameters};
+    ///
+    /// # fn main() -> Result<(), dugum::Error> {
+    /// let database = Database::in_memory()?;
+    /// let mut limits = Limits::default();
+    /// limits.rows = Some(1000);
+    /// let query = "UNWIND range(1, 5000) AS i RETURN i";
+    /// assert!(database.run_within(limits, query, &Parameters::new()).is_err());
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails for the same reasons as [`Self::run_with`], and with
+    /// [`ErrorKind::LimitExceeded`] if the query was stopped.
+    pub fn run_within(
+        &self,
+        limits: Limits,
+        query: &str,
+        parameters: &Parameters,
+    ) -> Result<Answer> {
+        self.run_in(None, query, parameters, limits)
     }
 
     /// Starts a transaction, in which any number of queries succeed or fail together.
@@ -178,6 +209,7 @@ impl Database {
         transaction: Option<&mut Transaction<'_>>,
         query: &str,
         parameters: &Parameters,
+        limits: Limits,
     ) -> Result<Answer> {
         let plan = self.plans().get(query).cloned();
         let tokens = if plan.is_some() {
@@ -190,8 +222,8 @@ impl Database {
             .map_or(tokens.len() <= SHORT_QUERY, |plan| plan.depth <= FLAT_PLAN);
         let run = || {
             no_panic(|| match plan {
-                Some(plan) => self.run_plan(transaction, &plan, parameters),
-                None => self.run_tokens(transaction, query, tokens, parameters),
+                Some(plan) => self.run_plan(transaction, &plan, parameters, limits),
+                None => self.run_tokens(transaction, query, tokens, parameters, limits),
             })
         };
         if is_flat {
@@ -217,6 +249,7 @@ impl Database {
         query: &str,
         tokens: Vec<Spot>,
         parameters: &Parameters,
+        limits: Limits,
     ) -> Result<Answer> {
         let parsed = match parse(query, tokens)? {
             Statement::Query(parsed) => parsed,
@@ -242,7 +275,7 @@ impl Database {
         };
         let plan = plan(&parsed, query, &self.procedures)?;
         if query.len() > LONGEST_KEPT_QUERY {
-            return self.run_plan(transaction, &plan, parameters);
+            return self.run_plan(transaction, &plan, parameters, limits);
         }
         let plan = Arc::new(plan);
         let mut plans = self.plans();
@@ -251,7 +284,7 @@ impl Database {
         }
         plans.insert(query.to_owned(), plan.clone());
         drop(plans);
-        self.run_plan(transaction, &plan, parameters)
+        self.run_plan(transaction, &plan, parameters, limits)
     }
 
     fn run_plan(
@@ -259,6 +292,7 @@ impl Database {
         transaction: Option<&mut Transaction<'_>>,
         plan: &Plan,
         parameters: &Parameters,
+        limits: Limits,
     ) -> Result<Answer> {
         if let Some(name) = plan
             .parameters
@@ -274,16 +308,17 @@ impl Database {
             }));
         }
         let rows = if let Some(transaction) = transaction {
-            transaction.run_plan(plan, parameters)?
+            transaction.run_plan(plan, parameters, limits)?
         } else if plan.writes {
             let mut transaction = self.begin_write()?;
-            let rows = transaction.run_plan(plan, parameters)?;
+            let rows = transaction.run_plan(plan, parameters, limits)?;
             transaction.commit()?;
             rows
         } else {
             let (snapshot, kept) = self.shelf.begin_read(&self.inner)?;
             let kept = RefCell::new(kept);
-            let graph = Graph::read(snapshot, &kept);
+            let mut graph = Graph::read(snapshot, &kept);
+            graph.watch = Watch::new(limits);
             let rows = Engine::new(graph, parameters, plan.number, None).run(plan);
             self.shelf.put_back(kept.into_inner());
             rows?
@@ -418,7 +453,7 @@ impl Transaction<'_> {
     /// [`Error::RolledBack`] if a query failed before.
     pub fn run_with(&mut self, query: &str, parameters: &Parameters) -> Result<Answer> {
         let database = self.database;
-        let result = database.run_in(Some(self), query, parameters);
+        let result = database.run_in(Some(self), query, parameters, Limits::default());
         if result.is_err() {
             self.roll_back();
         }
@@ -446,10 +481,16 @@ impl Transaction<'_> {
         });
     }
 
-    fn run_plan(&mut self, plan: &Plan, parameters: &Parameters) -> Result<Vec<Row>> {
+    fn run_plan(
+        &mut self,
+        plan: &Plan,
+        parameters: &Parameters,
+        limits: Limits,
+    ) -> Result<Vec<Row>> {
         let began = self.began;
         self.keep_open(|inner, kept| {
-            let graph = Graph::write(inner, kept)?;
+            let mut graph = Graph::write(inner, kept)?;
+            graph.watch = Watch::new(limits);
             Engine::new(graph, parameters, plan.number, began).run(plan)
         })
     }

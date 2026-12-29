@@ -137,6 +137,7 @@ impl<'a, 't> Counter<'a, 't> {
 
     /// The number of ways to do the steps from `at` on.
     fn count(&mut self, at: usize, each: Each<'_>) -> Result<u64> {
+        self.graph.watch.tick()?;
         let is_circle = at + 2 == self.steps.len() && self.circle.is_some();
         if is_circle && self.mark()? {
             return self.count_marked(at, each);

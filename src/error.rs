@@ -57,6 +57,8 @@ pub enum ErrorKind {
     ConstraintVerificationFailed,
     /// A procedure is missing or has failed.
     Procedure,
+    /// The query needs more than its [`Limits`](crate::Limits) allow.
+    LimitExceeded,
 }
 
 impl fmt::Display for ErrorKind {
@@ -69,6 +71,7 @@ impl fmt::Display for ErrorKind {
             Self::ParameterMissing => "ParameterMissing",
             Self::EntityNotFound => "EntityNotFound",
             Self::Procedure => "ProcedureError",
+            Self::LimitExceeded => "LimitExceeded",
             Self::ConstraintVerificationFailed => "ConstraintVerificationFailed",
         })
     }

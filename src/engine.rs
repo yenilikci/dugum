@@ -67,6 +67,8 @@ struct Groups<'p> {
     recent: Vec<Option<(i64, usize)>>,
     /// In the order in which they first appeared.
     found: Vec<(Vec<Value>, Vec<Accumulator>)>,
+    /// How many values all accumulators hold on to.
+    kept: usize,
 }
 
 /// What stops a run of stages.
@@ -111,6 +113,7 @@ impl<'t> Engine<'t> {
         let mut rows = Vec::new();
         for steps in &plan.parts {
             rows.extend(self.part(steps)?);
+            self.graph.watch.keep(rows.len())?;
         }
         if plan.columns.is_empty() {
             rows.clear();
@@ -120,6 +123,7 @@ impl<'t> Engine<'t> {
             rows.retain(|row| seen.insert(Key(row.clone())));
         }
         for value in rows.iter_mut().flatten() {
+            self.graph.watch.tick()?;
             self.fill(value)?;
         }
         if plan.writes {
@@ -274,6 +278,7 @@ impl<'t> Engine<'t> {
         let Some((stage, rest)) = stages.split_first_mut() else {
             return Ok(true);
         };
+        self.graph.watch.tick()?;
         match stage {
             Stage::Match(pattern, optional) => {
                 let mut empty = *optional;
@@ -335,6 +340,7 @@ impl<'t> Engine<'t> {
             }
             Stage::Distinct(seen) => {
                 if seen.insert(Key(row.clone())) {
+                    self.graph.watch.keep(seen.len())?;
                     self.push(rest, row)
                 } else {
                     Ok(true)
@@ -389,6 +395,7 @@ impl<'t> Engine<'t> {
             Stage::Group(groups) => groups.add(self, &mut row, 1).map(|()| true),
             Stage::Rows(rows) => {
                 rows.push(row);
+                self.graph.watch.keep(rows.len())?;
                 Ok(true)
             }
         }
@@ -497,6 +504,7 @@ impl<'t> Engine<'t> {
         match step {
             Step::Create(pattern) => {
                 for row in rows {
+                    self.graph.watch.tick()?;
                     row.resize(pattern.width, Value::Null);
                     self.create(pattern, row)?;
                 }
@@ -524,6 +532,7 @@ impl<'t> Engine<'t> {
                     } else {
                         on_match
                     };
+                    self.graph.watch.keep(merged.len())?;
                     for row in &mut merged[old..] {
                         self.apply(changes, row)?;
                     }
@@ -532,6 +541,7 @@ impl<'t> Engine<'t> {
             }
             Step::Change(changes) => {
                 for row in rows {
+                    self.graph.watch.tick()?;
                     self.apply(changes, row)?;
                 }
             }
@@ -775,17 +785,30 @@ impl<'t> Engine<'t> {
             }
         }
         for id in relationships {
+            self.graph.watch.tick()?;
             if let Some(record) = self.graph.relationship(id)? {
                 self.deleted_kinds.insert(id, self.graph.name(record.kind)?);
                 self.graph.delete_relationship(id)?;
             }
         }
         for id in nodes {
+            self.graph.watch.tick()?;
             self.graph.delete_node(id)?;
             self.deleted_nodes.insert(id);
         }
         Ok(())
     }
+}
+
+/// Whether an aggregate holds on to the values, and not only to a number.
+fn keeps_values(aggregate: &Aggregate) -> bool {
+    aggregate.distinct
+        || matches!(
+            aggregate.kind,
+            AggregateKind::Collect
+                | AggregateKind::PercentileContinuous
+                | AggregateKind::PercentileDiscrete
+        )
 }
 
 impl<'p> Groups<'p> {
@@ -798,6 +821,7 @@ impl<'p> Groups<'p> {
             texts: QuickMap::default(),
             recent: Vec::new(),
             found: Vec::new(),
+            kept: 0,
         }
     }
 
@@ -842,9 +866,15 @@ impl<'p> Groups<'p> {
                 .as_ref()
                 .map(|e| engine.eval(e, row))
                 .transpose()?;
-            accumulator.add(value, extra.as_ref())?;
+            if keeps_values(aggregate) {
+                self.kept -= accumulator.kept();
+                accumulator.add(value, extra.as_ref())?;
+                self.kept += accumulator.kept();
+            } else {
+                accumulator.add(value, extra.as_ref())?;
+            }
         }
-        Ok(())
+        self.check(engine)
     }
 
     /// Adds a row for each of these nodes, which all belong into the same slot.
@@ -872,13 +902,14 @@ impl<'p> Groups<'p> {
         if let Some(key) = key
             && aggregates.iter().all(counts_nodes)
         {
-            return engine.graph.each_property(nodes, key, |value| {
+            engine.graph.each_property(nodes, key, |value| {
                 let place = self.place_of(value);
                 for accumulator in &mut self.found[place].1 {
                     accumulator.count(true, 1);
                 }
                 Ok(())
-            });
+            })?;
+            return self.check(engine);
         }
         // First all groups, one for each node or one for all.
         let mut places = Vec::new();
@@ -923,13 +954,30 @@ impl<'p> Groups<'p> {
                 }
                 continue;
             };
+            if keeps_values(aggregate) {
+                engine.graph.each_property(nodes, name, |value| {
+                    let accumulator = &mut self.found[place(at)].1[column];
+                    at += 1;
+                    self.kept -= accumulator.kept();
+                    accumulator.add(value.clone(), None)?;
+                    self.kept += accumulator.kept();
+                    Ok(())
+                })?;
+                continue;
+            }
             engine.graph.each_property(nodes, name, |value| {
                 let accumulator = &mut self.found[place(at)].1[column];
                 at += 1;
                 accumulator.add(value.clone(), None)
             })?;
         }
-        Ok(())
+        self.check(engine)
+    }
+
+    /// Fails if it holds on to more than the query may.
+    #[inline]
+    fn check(&self, engine: &Engine<'_>) -> Result<()> {
+        engine.graph.watch.keep(self.found.len() + self.kept)
     }
 
     /// Where the group with this only key is in `found`. Adds the group if it is new.

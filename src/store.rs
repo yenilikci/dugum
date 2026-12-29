@@ -16,6 +16,7 @@ use crate::codec::{KeyRange, NodeRecord, Properties, RelationshipRecord, index_k
 use crate::dense::{Dense, Hop, Nearby, QuickMap, Span, has_bit, set_bit};
 use crate::error::{Error, ErrorKind, Result, failed, storage};
 use crate::eval::deleted;
+use crate::limits::Watch;
 use crate::matcher::Route;
 use crate::value::Value;
 
@@ -465,6 +466,7 @@ pub(crate) struct Graph<'t> {
     pub(crate) indexes: Vec<Index>,
     /// Where a unique index has to be checked before the commit.
     unchecked: BTreeSet<Place>,
+    pub(crate) watch: Watch,
 }
 
 /// Finds the nodes with a label by the value of a property.
@@ -633,6 +635,7 @@ impl<'t> Graph<'t> {
             label_changes: HashMap::new(),
             indexes,
             unchecked: BTreeSet::new(),
+            watch: Watch::default(),
         }
     }
 

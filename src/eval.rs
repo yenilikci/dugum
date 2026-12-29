@@ -111,6 +111,7 @@ impl Engine<'_> {
                 };
                 let mut results = Vec::new();
                 for item in items {
+                    self.graph.watch.tick()?;
                     let value = Self::with_item(item, row, |row| {
                         if let Some(test) = test
                             && self.truth(test, row)? != Some(true)
@@ -136,6 +137,7 @@ impl Engine<'_> {
                 };
                 let (mut yes, mut no, mut unknown) = (0, 0, 0);
                 for item in items {
+                    self.graph.watch.tick()?;
                     match Self::with_item(item, row, |row| self.truth(test, row))? {
                         Some(true) => yes += 1,
                         Some(false) => no += 1,

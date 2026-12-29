@@ -66,6 +66,12 @@ impl Accumulator {
         }
     }
 
+    /// How many values it holds on to.
+    pub(crate) fn kept(&self) -> usize {
+        let seen = self.seen.as_ref();
+        self.items.len() + seen.map_or(0, |seen| seen.integers.len() + seen.values.len())
+    }
+
     /// Counts this many rows, if they have a value.
     pub(crate) fn count(&mut self, has_value: bool, times: u64) {
         if has_value {

@@ -948,6 +948,7 @@ impl<'a, 't> Search<'a, 't> {
                 }
                 loop {
                     let nodes = ids.by_ref().take(MOST_NODES).collect::<Result<Vec<_>>>()?;
+                    engine.graph.watch.tick()?;
                     if nodes.is_empty() {
                         return Ok(true);
                     }
@@ -1017,6 +1018,7 @@ impl<'a, 't> Search<'a, 't> {
         let slot = self.pattern.nodes[node].slot;
         engine.graph.batches(label, &mut |ids| {
             if takes_nodes {
+                engine.graph.watch.tick()?;
                 (self.found)(&mut self.row, Found::Nodes(slot, ids))
             } else {
                 self.visit(at, node, ids.iter().copied().map(Ok), false)
@@ -1069,6 +1071,7 @@ impl<'a, 't> Search<'a, 't> {
 
     /// Tests what the move reached, then goes on.
     fn arrive(&mut self, at: usize, is_tested: bool) -> Result<bool> {
+        self.engine.graph.watch.tick()?;
         let step = &self.route.moves[at];
         for (node, labels) in &step.reached {
             let id = self.node(*node);
@@ -1216,6 +1219,7 @@ impl<'a, 't> Search<'a, 't> {
         from: u64,
     ) -> Result<impl Iterator<Item = Hop> + use<'a, 't>> {
         let graph: &'a Graph<'t> = &self.engine.graph;
+        graph.watch.tick()?;
         let hops = graph.hops_of(from, expand.direction, expand.types)?;
         Ok((0..hops.len()).map(move |at| graph.hop(&hops, at)))
     }

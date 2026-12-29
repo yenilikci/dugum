@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{env, fs, process, thread};
 
-use dugum::{Database, Date, DateTime, Duration, Error, ErrorKind, Parameters, Value};
+use dugum::{Database, Date, DateTime, Duration, Error, ErrorKind, Limits, Parameters, Value};
 
 /// An empty folder that is removed at the end of a test.
 struct Folder(PathBuf);
@@ -2558,4 +2558,90 @@ fn an_index_never_changes_the_first_rows() {
         let answer = transaction.run("MATCH (b:B) RETURN b.all ORDER BY b.all DESC LIMIT 1");
         assert_eq!(answer.unwrap().rows, [[expected]], "{change}");
     }
+}
+
+/// The code of the error for a query that needs more than the limits allow.
+fn stopped(database: &Database, time: Option<u64>, rows: Option<usize>, query: &str) -> String {
+    let mut limits = Limits::default();
+    limits.time = time.map(std::time::Duration::from_millis);
+    limits.rows = rows;
+    match database.run_within(limits, query, &Parameters::new()) {
+        Err(Error::Query(error)) if error.kind == ErrorKind::LimitExceeded => error.code.to_owned(),
+        other => panic!("{query}: {other:?}"),
+    }
+}
+
+#[test]
+fn a_query_stops_when_its_time_is_over() {
+    let database = Database::in_memory().unwrap();
+    database
+        .run("UNWIND range(1, 400) AS i CREATE (:N {i: i})")
+        .unwrap();
+    database
+        .run("MATCH (a:N), (b:N) WHERE a.i <> b.i AND (a.i + b.i) % 9 = 0 CREATE (a)-[:R]->(b)")
+        .unwrap();
+    // Each spends its time in another loop, and would take minutes or years.
+    for query in [
+        "MATCH (a), (b), (c), (d), (e) WHERE a.i + b.i + c.i + d.i + e.i = 0 RETURN a",
+        "MATCH (a)-->(b)-->(c)-->(d)-->(e)-->(f) RETURN count(*)",
+        "MATCH (a)-->(b)-->(c)-->(d)-->(a) RETURN a.i % 2, count(b)",
+        "MATCH (a)-[*]->(b) RETURN count(b)",
+        "MATCH (a)-[*30..]->(b) RETURN count(b)",
+        "MATCH (a), (b), (c) MATCH (d) RETURN d.i, count(*)",
+        "UNWIND range(1, 1000000) AS a UNWIND range(1, 1000000) AS b RETURN count(*)",
+        "RETURN size([a IN range(1, 1000000) WHERE any(b IN range(1, 1000) WHERE a = -b)])",
+        "UNWIND range(1, 1000000) AS a MATCH (n) SET n.i = a",
+        "UNWIND range(1, 10000000) AS a CREATE (:New)",
+        "UNWIND range(1, 1000000) AS a MERGE (n:N {i: -a})",
+    ] {
+        let start = std::time::Instant::now();
+        assert_eq!(
+            stopped(&database, Some(50), None, query),
+            "TimeLimit",
+            "{query}"
+        );
+        assert!(start.elapsed().as_secs() < 20, "{query}");
+    }
+    // Nothing of what the stopped queries changed is left.
+    let left = ask(
+        &database,
+        "MATCH (n) RETURN [count(n), max(n.i), count(n:New)]",
+    );
+    assert_eq!(left.to_string(), "[400, 400, 400]");
+}
+
+#[test]
+fn a_query_stops_when_it_keeps_too_many_rows() {
+    let database = Database::in_memory().unwrap();
+    database
+        .run("UNWIND range(1, 100) AS i CREATE (:N {i: i, half: i / 2})")
+        .unwrap();
+    for query in [
+        "MATCH (n) RETURN n",
+        "MATCH (n) RETURN n.i ORDER BY n.half LIMIT 1",
+        "MATCH (n) RETURN DISTINCT n.i",
+        "MATCH (n) RETURN n.i, count(*)",
+        "MATCH (n) RETURN n.i, n.half, count(*)",
+        "MATCH (n) RETURN collect(n.i)",
+        "MATCH (n) WITH n.i AS i, 1 AS one RETURN one, collect(i)",
+        "MATCH (n) RETURN count(DISTINCT n.i)",
+        "MATCH (n) WHERE n.i <= 50 RETURN n.i UNION ALL MATCH (n) WHERE n.i > 50 RETURN n.i",
+        "UNWIND range(1, 100) AS i MERGE (n:New {i: i})",
+    ] {
+        assert_eq!(
+            stopped(&database, None, Some(99), query),
+            "RowLimit",
+            "{query}"
+        );
+        let mut limits = Limits::default();
+        // A group with 100 values counts as 101.
+        limits.rows = Some(101);
+        let answer = database.run_within(limits, query, &Parameters::new());
+        answer.unwrap_or_else(|error| panic!("{query}: {error}"));
+    }
+    // What is only counted is not kept.
+    let mut limits = Limits::default();
+    limits.rows = Some(1);
+    let answer = database.run_within(limits, "MATCH (n:N) RETURN sum(n.i)", &Parameters::new());
+    assert_eq!(answer.unwrap().rows, [[Value::from(5050)]]);
 }
