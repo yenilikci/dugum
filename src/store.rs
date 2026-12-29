@@ -219,6 +219,8 @@ pub(crate) struct Kept {
     sought: QuickMap<(u32, u32), Keys>,
     /// How many keys are in it.
     sought_keys: usize,
+    /// How many nodes an index lists, by label and property. A change to a node adjusts it.
+    listed: QuickMap<(u32, u32), u64>,
     /// The nodes that this transaction changed.
     changed_nodes: Vec<u64>,
     names: KnownNames,
@@ -299,6 +301,7 @@ impl Kept {
         *self = Self {
             changed: true,
             names: std::mem::take(&mut self.names),
+            listed: std::mem::take(&mut self.listed),
             ..Self::default()
         };
     }
@@ -412,6 +415,7 @@ impl Shelf {
         {
             taken.sought = std::mem::take(&mut kept.sought);
             taken.sought_keys = std::mem::take(&mut kept.sought_keys);
+            taken.listed.clone_from(&kept.listed);
         }
         taken
     }
@@ -429,6 +433,7 @@ impl Shelf {
             if kept.changed {
                 shelved.kept = None;
             } else if let Some(shelved) = &mut shelved.kept {
+                shelved.listed.clear();
                 for id in &kept.changed_nodes {
                     shelved.forget_node(*id);
                 }
@@ -444,6 +449,7 @@ impl Shelf {
         if result.is_ok() && shelved.version == version {
             let shelved = shelved.kept.get_or_insert_default();
             (shelved.sought, shelved.sought_keys) = (kept.sought, kept.sought_keys);
+            shelved.listed = kept.listed;
         }
         result
     }
@@ -547,6 +553,22 @@ fn tables_of(transaction: &WriteTransaction) -> Result<WriteTables<'_>> {
         indexes: transaction.open_table(INDEXES).map_err(storage)?,
         index_entries: transaction.open_table(INDEX_ENTRIES).map_err(storage)?,
     })
+}
+
+/// A key in the table of the entries: label, property, key of the value and node.
+type EntryPlace<'a> = (u32, u32, &'a [u8], u64);
+
+/// The entries of the index for a label and a property that have these keys.
+fn bounds(
+    (label, property): (u32, u32),
+    (first, (last, includes_last)): &KeyRange,
+) -> (Bound<EntryPlace<'_>>, Bound<EntryPlace<'_>>) {
+    let end = if *includes_last {
+        Bound::Included((label, property, &last[..], u64::MAX))
+    } else {
+        Bound::Excluded((label, property, &last[..], 0))
+    };
+    (Bound::Included((label, property, first, 0)), end)
 }
 
 /// No key of a value starts with this byte.
@@ -1249,6 +1271,15 @@ impl<'t> Graph<'t> {
     ) -> Result<()> {
         let old = old.map(|old| self.places(old)).unwrap_or_default();
         let new = new.map(|new| self.places(new)).unwrap_or_default();
+        let mut kept = self.kept.borrow_mut();
+        for (places, change) in [(&old, -1), (&new, 1)] {
+            for (label, property, _) in places {
+                if let Some(count) = kept.listed.get_mut(&(*label, *property)) {
+                    *count = count.saturating_add_signed(change);
+                }
+            }
+        }
+        drop(kept);
         let entries = &mut self.writable()?.index_entries;
         for (label, property, key) in old.difference(&new) {
             entries
@@ -1297,15 +1328,9 @@ impl<'t> Graph<'t> {
                 return Ok(Box::new((0..ids.len()).map(move |at| Ok(ids[at]))));
             }
         }
-        let entries = move |(first, last): KeyRange| {
-            let (last, includes_last) = last;
-            let start = Bound::Included((label, property, &first[..], 0));
-            let end = if includes_last {
-                Bound::Included((label, property, &last[..], u64::MAX))
-            } else {
-                Bound::Excluded((label, property, &last[..], 0))
-            };
-            on!(self, index_entries => index_entries.range((start, end)).map_err(storage))
+        let entries = move |range: KeyRange| {
+            let range = bounds((label, property), &range);
+            on!(self, index_entries => index_entries.range(range).map_err(storage))
         };
         Ok(Box::new(ranges.into_iter().flat_map(move |range| {
             let (entries, error) = match entries(range) {
@@ -1317,6 +1342,53 @@ impl<'t> Graph<'t> {
                 .into_iter()
                 .chain(ids.map(|entry| Ok(entry.map_err(storage)?.0.value().3)))
         })))
+    }
+
+    /// Calls `found` with the entries of an index in the order of their keys, until it
+    /// returns false. Returns false if it was stopped that way.
+    pub(crate) fn each_entry(
+        &self,
+        index: Index,
+        range: &KeyRange,
+        descending: bool,
+        found: &mut dyn FnMut(&[u8], u64) -> Result<bool>,
+    ) -> Result<bool> {
+        let range = bounds((index.label, index.property), range);
+        let mut entries = on!(self, index_entries => index_entries.range(range).map_err(storage)?);
+        while let Some(entry) = if descending {
+            entries.next_back()
+        } else {
+            entries.next()
+        } {
+            let entry = entry.map_err(storage)?.0;
+            let (_, _, key, id) = entry.value();
+            if !found(key, id)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether an index lists every node with its label. It has no node without the
+    /// property, and none with a value that equals nothing.
+    pub(crate) fn lists_all(&self, index: Index) -> Result<bool> {
+        let place = (index.label, index.property);
+        let known = self.kept.borrow().listed.get(&place).copied();
+        let listed = if let Some(listed) = known {
+            listed
+        } else {
+            let range = (vec![0], (LAST_KEY.to_vec(), false));
+            let range = bounds(place, &range);
+            let entries = on!(self, index_entries => index_entries.range(range).map_err(storage)?);
+            let mut listed = 0;
+            for entry in entries {
+                entry.map_err(storage)?;
+                listed += 1;
+            }
+            self.kept.borrow_mut().listed.insert(place, listed);
+            listed
+        };
+        Ok(listed == self.label_count(index.label)?)
     }
 
     /// Reads the nodes under one key and keeps them, unless there are many.
@@ -1379,6 +1451,7 @@ impl<'t> Graph<'t> {
             .indexes
             .insert((label, property), unique)
             .map_err(storage)?;
+        self.kept.borrow_mut().listed.remove(&(label, property));
         self.indexes.push(index);
         let ids: Vec<u64> = self.scan(Some(label))?.collect::<Result<_>>()?;
         for id in ids {

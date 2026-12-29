@@ -1,16 +1,20 @@
 //! Finds the places in the graph where a pattern fits.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
 use crate::ast::Operator;
-use crate::codec::{KeyRange, has_exact_key, index_key, keys_from, keys_up_to};
+use crate::codec::{
+    KeyRange, has_exact_key, index_key, keys_from, keys_up_to, keys_with_prefix, sorted_keys,
+    sorted_part,
+};
 use crate::count::{Counter, Follow};
 use crate::dense::Hop;
 use crate::engine::{Engine, Row};
 use crate::error::Result;
 use crate::eval::wrong_type;
-use crate::plan::{Aggregate, AggregateKind, Expr, Pattern, RelationshipPattern};
+use crate::plan::{Aggregate, AggregateKind, Expr, NodePattern, Pattern, RelationshipPattern};
 use crate::store::{Direction, Graph, Index};
 use crate::value::{Node, Path, Relationship, Value};
 
@@ -19,6 +23,10 @@ use crate::value::{Node, Path, Relationship, Value};
 const USUAL_MATCHES: u64 = 10;
 /// Which part of the nodes is taken to be within a range: one in this many.
 const USUAL_RANGE: u64 = 3;
+
+/// Which part of the nodes a search in the order of an index looks at before it gives up:
+/// one in this many.
+const GIVE_UP: u64 = 8;
 
 /// How many nodes from an index go to a group at a time.
 const MOST_NODES: usize = 1024;
@@ -34,6 +42,8 @@ pub(crate) struct Route {
     follows: Vec<Follow>,
     /// Whether the last move is all that the row still needs, apart from its tests.
     ends_there: bool,
+    /// About how many nodes it starts from.
+    starts: u64,
     /// How the group after this pattern can take what the last moves find.
     tail: OnceLock<Option<Tail>>,
 }
@@ -57,6 +67,42 @@ pub(crate) enum Found<'a> {
     Times(u64),
     /// A row for each of these nodes, which belong into this slot. The rest is the same.
     Nodes(usize, &'a [u64]),
+}
+
+/// What an `ORDER BY` with a `LIMIT` asks for first: a property of a node.
+pub(crate) struct ByProperty<'a> {
+    slot: usize,
+    name: &'a str,
+    descending: bool,
+    /// Whether nothing else decides between equal values.
+    is_all: bool,
+    /// Identifies it in its plan.
+    address: usize,
+}
+
+impl<'a> ByProperty<'a> {
+    /// `columns` are the values that are in the row after the first `width` ones.
+    pub(crate) fn new(keys: &'a [(Expr, bool)], width: usize, columns: &'a [Expr]) -> Option<Self> {
+        let (key, descending) = keys.first()?;
+        // What a column stands for, and anything else as it is.
+        let resolve = |expr: &'a Expr| match expr {
+            Expr::Slot(slot) if *slot >= width => columns.get(slot - width),
+            _ => Some(expr),
+        };
+        let Expr::Property(owner, name) = resolve(key)? else {
+            return None;
+        };
+        let Expr::Slot(slot) = resolve(owner)? else {
+            return None;
+        };
+        Some(Self {
+            slot: *slot,
+            name,
+            descending: *descending,
+            is_all: keys.len() == 1,
+            address: std::ptr::from_ref(key).addr(),
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -137,21 +183,8 @@ impl Engine<'_> {
         group: Option<(&[Expr], &[Aggregate])>,
         found: &mut dyn FnMut(&mut Row, Found<'_>) -> Result<bool>,
     ) -> Result<bool> {
-        let nodes = pattern.nodes.iter().filter(|n| n.bound);
-        for (slot, is_node) in nodes.map(|n| (n.slot, true)).chain(
-            pattern
-                .relationships
-                .iter()
-                .filter(|r| r.bound)
-                .map(|r| (r.slot, false)),
-        ) {
-            match &row[slot] {
-                // An OPTIONAL MATCH left it empty.
-                Value::Null => return Ok(true),
-                Value::Node(_) if is_node => {}
-                Value::Relationship(_) | Value::List(_) if !is_node => {}
-                other => return Err(wrong_type("a node or a relationship", other)),
-            }
+        if !has_all_bound(pattern, &row)? {
+            return Ok(true);
         }
         let route = self.route(pattern)?;
         let Some(route) = &*route else {
@@ -186,24 +219,158 @@ impl Engine<'_> {
         .go(0)
     }
 
+    /// Calls `found` with rows that fit, in the order of a property, until none that is left
+    /// can be among the first `most`. `found` returns how many rows there are.
+    ///
+    /// Returns false if no index is of use. The rows until then do not count.
+    pub(crate) fn matches_in_order(
+        &self,
+        pattern: &Pattern,
+        row: &Row,
+        order: &ByProperty<'_>,
+        most: u64,
+        found: &mut dyn FnMut(&mut Row) -> Result<u64>,
+    ) -> Result<bool> {
+        let is_node = |n: &NodePattern| n.slot == order.slot && !n.bound;
+        let Some(first) = pattern.nodes.iter().position(is_node) else {
+            return Ok(false);
+        };
+        let Some(index) = self.index_for(&pattern.nodes[first], order.name)? else {
+            return Ok(false);
+        };
+        if !has_all_bound(pattern, row)? {
+            return Ok(true);
+        }
+        let route = self.route(pattern)?;
+        let Some(route) = &*route else {
+            return Ok(true);
+        };
+        // The usual way is as good if it starts from so few nodes.
+        if route.starts <= most {
+            return Ok(false);
+        }
+        // Most nodes may turn out not to fit. After this many the usual way is better, as
+        // it reads them in the order in which they are stored.
+        let mut left = (route.starts / GIVE_UP).saturating_add(most.saturating_mul(2));
+
+        let mut row = row.clone();
+        row.resize(pattern.width, Value::Null);
+        let known: Vec<bool> = pattern.nodes.iter().map(|n| n.bound).collect();
+        let open: Vec<usize> = (0..pattern.relationships.len()).collect();
+        let unknown = unknown_slots(pattern, &known, &open);
+        let mut conditions = conditions(pattern, order.slot, order.name, &unknown);
+        conditions.retain(|condition| condition.operator != Operator::In);
+        // Without a condition, the nodes that the index does not list are the last ones, or
+        // the first in descending order.
+        let has_all = !conditions.is_empty() || self.graph.lists_all(index)?;
+        if order.descending && !has_all {
+            return Ok(false);
+        }
+        let mut ranges: Vec<KeyRange> = if conditions.is_empty() {
+            sorted_keys().collect()
+        } else if let Some((ranges, _)) = self.key_ranges(pattern, &conditions, &mut row) {
+            ranges
+        } else {
+            return Ok(false);
+        };
+        if order.descending {
+            ranges.reverse();
+        }
+
+        let given = Some((first, index.label));
+        let route = self.kept_route(order.address, || self.find_route(pattern, given))?;
+        let Some(route) = &*route else {
+            return Ok(true);
+        };
+        let rows = Cell::new(0);
+        let mut search = Search {
+            engine: self,
+            pattern,
+            route,
+            row,
+            used: Vec::new(),
+            walks: vec![Vec::new(); pattern.relationships.len()],
+            counter: None,
+            takes_nodes: false,
+            found: &mut |row, _| {
+                rows.set(found(row)?);
+                Ok(true)
+            },
+        };
+        let mut last = Vec::new();
+        for range in &ranges {
+            let mut is_done = false;
+            let mut visit = |key: &[u8], id| {
+                let (part, is_equal) = sorted_part(key);
+                if part != last {
+                    is_done = rows.get() >= most;
+                    last.clear();
+                    last.extend_from_slice(part);
+                }
+                if is_done || left == 0 {
+                    return Ok(false);
+                }
+                left -= 1;
+                put_node(&mut search.row[order.slot], id);
+                search.go(0)?;
+                is_done = order.is_all && is_equal && rows.get() >= most;
+                Ok(!is_done)
+            };
+            if !self
+                .graph
+                .each_entry(index, range, order.descending, &mut visit)?
+            {
+                return Ok(is_done);
+            }
+        }
+        Ok(has_all || rows.get() >= most)
+    }
+
+    /// The index for a property of a node.
+    fn index_for(&self, node: &NodePattern, name: &str) -> Result<Option<Index>> {
+        if self.graph.indexes.is_empty() {
+            return Ok(None);
+        }
+        let property = self.graph.find_name(name)?;
+        for label in &node.labels {
+            let label = self.graph.find_name(label)?;
+            let mut indexes = self.graph.indexes.iter();
+            let index = indexes.find(|i| (Some(i.label), Some(i.property)) == (label, property));
+            if index.is_some() {
+                return Ok(index.copied());
+            }
+        }
+        Ok(None)
+    }
+
     /// The route for a pattern, or `None` if the graph has none of its labels.
     fn route(&self, pattern: &Pattern) -> Result<Arc<Option<Route>>> {
-        // The plan does not move while it is used, so the address identifies the pattern.
-        let key = (self.plan, std::ptr::from_ref(pattern).addr());
+        let address = std::ptr::from_ref(pattern).addr();
+        self.kept_route(address, || self.find_route(pattern, None))
+    }
+
+    /// The plan does not move while it is used, so the address of a part identifies it.
+    fn kept_route(
+        &self,
+        address: usize,
+        find: impl FnOnce() -> Result<Option<Route>>,
+    ) -> Result<Arc<Option<Route>>> {
+        let key = (self.plan, address);
         if let Some(route) = self.graph.route(key) {
             return Ok(route);
         }
-        let route = Arc::new(self.find_route(pattern)?);
+        let route = Arc::new(find()?);
         self.graph.keep_route(key, route.clone());
         Ok(route)
     }
 
-    /// Starts where the fewest nodes are, and follows relationships from there.
+    /// Starts where the fewest nodes are, and follows relationships from there. `given` is
+    /// a node that is found in another way before, and a label that it has.
     #[allow(
         clippy::too_many_lines,
         reason = "the steps of a search belong together"
     )]
-    fn find_route(&self, pattern: &Pattern) -> Result<Option<Route>> {
+    fn find_route(&self, pattern: &Pattern, given: Option<(usize, u32)>) -> Result<Option<Route>> {
         let mut labels = Vec::new();
         for node in &pattern.nodes {
             let ids = node.labels.iter().map(|label| self.graph.find_name(label));
@@ -239,7 +406,13 @@ impl Engine<'_> {
             Ok(Some(ids))
         };
 
-        let mut known: Vec<bool> = pattern.nodes.iter().map(|n| n.bound).collect();
+        if let Some((node, label)) = given {
+            labels[node].retain(|l| *l != label);
+        }
+        let given = given.map(|(node, _)| node);
+        let nodes = pattern.nodes.iter().enumerate();
+        let mut known: Vec<bool> = nodes.map(|(at, n)| n.bound || Some(at) == given).collect();
+        let mut first = None;
         let mut open: Vec<usize> = (0..pattern.relationships.len()).collect();
         let mut moves = Vec::new();
         let bound = (0..known.len()).filter(|node| known[*node]);
@@ -310,7 +483,8 @@ impl Engine<'_> {
                         best = Some((cost, node, go));
                     }
                 }
-                let Some((_, node, go)) = best else { break };
+                let Some((cost, node, go)) = best else { break };
+                first.get_or_insert(cost);
                 known[node] = true;
                 // Where it starts, the nodes already have this label.
                 let given = match go {
@@ -355,6 +529,7 @@ impl Engine<'_> {
             last_tests,
             follows,
             ends_there,
+            starts: first.unwrap_or(1),
             tail: OnceLock::new(),
         }))
     }
@@ -439,6 +614,9 @@ impl Engine<'_> {
                     let ranges = keys.into_iter().map(|key| (key.clone(), (key, true)));
                     return Some((ranges.collect(), is_exact));
                 }
+                (Operator::StartsWith, Value::String(prefix)) => Some(keys_with_prefix(prefix)),
+                // It is null for anything but a text.
+                (Operator::StartsWith, _) => None,
                 (Operator::In, _) | (_, Value::List(_)) => return None,
                 (Operator::Less, value) => keys_up_to(value, false),
                 (Operator::LessOrEqual, value) => keys_up_to(value, true),
@@ -458,6 +636,27 @@ impl Engine<'_> {
         });
         Some((ranges.collect(), is_exact))
     }
+}
+
+/// Whether the row has what the pattern takes from it. Without that, nothing can fit.
+fn has_all_bound(pattern: &Pattern, row: &Row) -> Result<bool> {
+    let nodes = pattern.nodes.iter().filter(|n| n.bound);
+    for (slot, is_node) in nodes.map(|n| (n.slot, true)).chain(
+        pattern
+            .relationships
+            .iter()
+            .filter(|r| r.bound)
+            .map(|r| (r.slot, false)),
+    ) {
+        match &row[slot] {
+            // An OPTIONAL MATCH left it empty.
+            Value::Null => return Ok(false),
+            Value::Node(_) if is_node => {}
+            Value::Relationship(_) | Value::List(_) if !is_node => {}
+            other => return Err(wrong_type("a node or a relationship", other)),
+        }
+    }
+    Ok(true)
 }
 
 fn seek(node: usize, index: &Index, conditions: Vec<Condition>) -> Go {
@@ -498,7 +697,7 @@ fn conditions(pattern: &Pattern, slot: usize, name: &str, unknown: &[usize]) -> 
                 Operator::LessOrEqual => Some(Operator::GreaterOrEqual),
                 Operator::Greater => Some(Operator::Less),
                 Operator::GreaterOrEqual => Some(Operator::LessOrEqual),
-                Operator::In => None,
+                Operator::In | Operator::StartsWith => None,
                 _ => continue,
             };
             let (operator, value_first) = if is_property(a) && is_known(b, unknown) {

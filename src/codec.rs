@@ -151,8 +151,53 @@ pub(crate) fn keys_up_to(value: &Value, or_equal: bool) -> Option<KeyRange> {
     Some((vec![of_type], (last, or_equal || !has_exact_key(value))))
 }
 
+/// Like [`keys_from`], for the texts that start with `prefix`.
+pub(crate) fn keys_with_prefix(prefix: &str) -> KeyRange {
+    let mut first = vec![STRING];
+    first.extend_from_slice(prefix.as_bytes());
+    first.truncate(LONGEST_KEY);
+    let mut last = first.clone();
+    // No byte of a text is 255, so this is after all keys that start like it.
+    if let Some(byte) = last.last_mut() {
+        *byte += 1;
+    }
+    (first, (last, false))
+}
+
+/// The keys of all values, by type in the order of `ORDER BY`.
+pub(crate) fn sorted_keys() -> impl DoubleEndedIterator<Item = KeyRange> {
+    let types = [
+        LIST,
+        DATE_TIME,
+        LOCAL_DATE_TIME,
+        DATE,
+        TIME,
+        LOCAL_TIME,
+        DURATION,
+        STRING,
+        TRUE,
+        FLOAT,
+    ];
+    types
+        .map(|tag| (vec![tag], (vec![tag + 1], false)))
+        .into_iter()
+}
+
+/// The part of a key that `ORDER BY` follows: of two values of one type, the one with the
+/// smaller part comes first. Values with the same part can be in any order, unless they
+/// are all equal to those with this key, which is the second answer.
+pub(crate) fn sorted_part(key: &[u8]) -> (&[u8], bool) {
+    match key.first() {
+        Some(&(LIST | DURATION)) => (&key[..1], false),
+        // Those at the same moment are in the order of their time zones.
+        Some(&(TIME | DATE_TIME)) => (key, false),
+        _ => (&key[..key.len().min(LONGEST_KEY)], key.len() <= LONGEST_KEY),
+    }
+}
+
 /// Whether the keys that are equal to that of this value, less or greater are exactly
-/// those of the values that compare with it in the same way.
+/// those of the values that compare with it in the same way. For a text, also whether the
+/// keys that start like its key are those of the texts that start with it.
 pub(crate) fn has_exact_key(value: &Value) -> bool {
     match value {
         Value::Integer(_) => true,
@@ -530,6 +575,30 @@ mod tests {
 
     /// Checks that a range finds `a` if it compares with `b` like that, and only then if
     /// the key of `b` is exact.
+    /// The place of a key in [`sorted_keys`], and its part that `ORDER BY` follows.
+    fn sorted_place(key: &[u8]) -> (usize, &[u8]) {
+        let mut types = sorted_keys();
+        let at = types.position(|(first, (last, _))| *first <= *key && *key < *last);
+        (at.unwrap(), sorted_part(key).0)
+    }
+
+    fn check_order(a: &Value, b: &Value) {
+        let [key, other] = [a, b].map(|v| index_key(v).unwrap());
+        let order = sorted_place(&key).cmp(&sorted_place(&other));
+        if order.is_ne() {
+            assert_eq!(a.order(b), order, "{a} and {b}");
+        } else if key == other && sorted_part(&key).1 {
+            assert_eq!(a.order(b), Ordering::Equal, "{a} and {b}");
+        }
+        if let (Value::String(text), Value::String(prefix)) = (a, b) {
+            let (first, (last, _)) = keys_with_prefix(prefix);
+            let is_found = first <= key && key < last;
+            if has_exact_key(b) || !is_found {
+                assert_eq!(is_found, text.starts_with(prefix), "{a} and {b}");
+            }
+        }
+    }
+
     fn check_ranges(a: &Value, b: &Value) {
         if matches!(b, Value::List(_)) {
             return;
@@ -625,6 +694,8 @@ mod tests {
                 Value::LocalDateTime("1970-01-02T00:00".parse().unwrap()),
                 Value::Duration("P1M".parse().unwrap()),
                 Value::Duration("P30D".parse().unwrap()),
+                Value::Duration("P31D".parse().unwrap()),
+                Value::List(vec![text("a")]),
                 Value::List(vec![]),
                 Value::List(vec![1.into(), 2.0.into()]),
                 Value::List(vec![1.0.into(), 2.into()]),
@@ -639,6 +710,7 @@ mod tests {
                     assert!(!same_key, "{a} <> {b}");
                 }
                 check_ranges(a, b);
+                check_order(a, b);
             }
         }
         let nan = Value::Float(f64::NAN);

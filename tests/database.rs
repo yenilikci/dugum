@@ -407,6 +407,8 @@ fn an_index_never_changes_an_answer() {
                 format!("MATCH (n:A) WHERE {value} > n.x >= {other} RETURN n"),
                 format!("MATCH (n:A) WHERE n.x IN [{value}, {other}, 1, 1.0] RETURN n"),
                 format!("MATCH (a:A)-[r]->(b:B) WHERE b.x >= {value} RETURN a, r, b"),
+                format!("MATCH (n:A) WHERE n.x STARTS WITH {value} RETURN n"),
+                format!("MATCH (n:A) WHERE {value} STARTS WITH n.x RETURN n"),
                 format!("UNWIND [{value}, {other}] AS v MATCH (n:A) WHERE n.x < v RETURN n, v"),
             ] {
                 both(&query);
@@ -433,6 +435,10 @@ fn an_index_never_changes_an_answer() {
         "MATCH (a:A), (b:B) WHERE a.y < b.a AND b.a IN [a.y + 1, a.y + 2] RETURN a, b",
         "MATCH (n:A) WHERE n.y IN [3, 4] SET n.y = n.y + 1 RETURN n",
         "MATCH (n:A) WHERE n.y = 1 + null RETURN n",
+        "MATCH (n:A) WHERE n.x STARTS WITH 'longlong' RETURN count(n)",
+        "MATCH (n:A) WHERE n.x STARTS WITH 'l' AND n.x > 'lonf' AND n.y > 3 RETURN n",
+        "MATCH (a:A), (b:B) WHERE b.x STARTS WITH a.x RETURN a, b",
+        "MATCH (n:A) WHERE n.x STARTS WITH $missing.x RETURN n",
         "MATCH (n:A {y: 7}) SET n.y = 1000 WITH n MATCH (m:A {y: 1000}) RETURN m",
         "MATCH (n:A {y: 8}) DETACH DELETE n WITH 1 AS one MATCH (m:A {y: 8}) RETURN m",
     ] {
@@ -2382,4 +2388,174 @@ fn other_threads_wait_with_their_changes_for_a_transaction() {
         });
     });
     assert_eq!(ask(&database, "MATCH (n:N) RETURN n.i"), Value::from(375));
+}
+
+/// Queries that ask for the first rows in the order of a property.
+fn sorted(direction: &str, limit: &str) -> Vec<String> {
+    let end = format!("{direction} {limit}");
+    vec![
+        // Only the sorted value, as equal ones can come in any order.
+        format!("MATCH (b:B) RETURN b.all ORDER BY b.all {end}"),
+        format!("MATCH (a:A) RETURN a.y AS y ORDER BY y {end}"),
+        format!("MATCH (b:B) RETURN b ORDER BY b.all {direction}, b.id {limit}"),
+        format!("MATCH (b:B) RETURN b.id AS i, b.all AS v ORDER BY v {direction}, i {limit}"),
+        format!("MATCH (a:A) RETURN a.id, a.x ORDER BY a.x {direction}, a.id {limit}"),
+        format!("MATCH (a:A:C) RETURN a.id ORDER BY a.x {direction}, a.id {limit}"),
+        format!("MATCH (a:A) WITH a ORDER BY a.x {direction}, a.id {limit} RETURN collect(a.id)"),
+        format!("MATCH (a:A) WHERE a.y = 2 RETURN a.id ORDER BY a.x {direction}, a.id {limit}"),
+        format!("MATCH (b:B) WHERE b.all > 9 RETURN b.id ORDER BY b.all {direction}, b.id {limit}"),
+        format!(
+            "MATCH (b:B) WHERE 9 < b.all <= 20 RETURN b.id ORDER BY b.all {direction}, b.id {limit}"
+        ),
+        format!(
+            "MATCH (b:B) WHERE b.all IN [30, 'text', 3, 5] RETURN b.id ORDER BY b.all {direction}, b.id {limit}"
+        ),
+        format!(
+            "MATCH (a:A) WHERE a.x STARTS WITH 'l' RETURN a.id ORDER BY a.x {direction}, a.id {limit}"
+        ),
+        format!(
+            "MATCH (a:A)-[:R]->(b:B) RETURN a.id, b.id ORDER BY b.all {direction}, b.id {limit}"
+        ),
+        format!(
+            "MATCH (a:A)-[:R]->(b) WHERE b.id > 50 RETURN b.id ORDER BY a.x {direction}, a.id {limit}"
+        ),
+        format!(
+            "MATCH (a:A), (b:B {{id: a.id + 1}}) RETURN a.id, b.id ORDER BY a.x {direction}, a.id {limit}"
+        ),
+        format!(
+            "WITH 9 AS least MATCH (b:B) WHERE b.all > least RETURN b.id ORDER BY b.all {direction}, b.id {limit}"
+        ),
+        format!(
+            "UNWIND [3, 9] AS least MATCH (b:B) WHERE b.all > least RETURN b.id ORDER BY b.all {direction}, b.id, least {limit}"
+        ),
+        format!(
+            "MATCH (b:B) OPTIONAL MATCH (b)<-[:R]-(a:A) RETURN b.id, a.id ORDER BY b.all {direction}, b.id {limit}"
+        ),
+        format!("MATCH (b:B) RETURN DISTINCT b.all ORDER BY b.all {end}"),
+        format!("MATCH (b:B) RETURN b.all % 3 AS m, count(*) ORDER BY m {end}"),
+        format!("MATCH (b:B) RETURN b.id, b.all + 0 AS v ORDER BY v {direction}, b.id {limit}"),
+        format!("MATCH (a:V) RETURN a.x AS x, a.y AS y ORDER BY y {direction}, a.id {limit}"),
+        format!(
+            "OPTIONAL MATCH (n:Nope) RETURN EXISTS {{ MATCH (n), (b:B) RETURN b.id ORDER BY b.all {end} }}"
+        ),
+        format!(
+            "MATCH (b:B) OPTIONAL MATCH (b)<-[:R]-(a:C) RETURN b.id AS i, a.id ORDER BY b.all {direction}, i {limit}"
+        ),
+        format!(
+            "MATCH (b:B) MATCH (b)<-[:R]-(a) MATCH (c:C {{id: a.id}}) RETURN a.id, b.all AS v ORDER BY v {direction}, a.id {limit}"
+        ),
+        format!(
+            "MATCH (c:C) MATCH (c)-[:R]->(b:B) RETURN c.id ORDER BY b.all {direction}, b.id {limit}"
+        ),
+        format!(
+            "MATCH (:A {{id: 9}})-[r]->() WITH r, count(*) AS c MATCH (a:A)-[r]->(), (b:B) RETURN b.id, a.id ORDER BY b.all {direction}, b.id {limit}"
+        ),
+        format!("MATCH (a:Nope) RETURN a.all ORDER BY a.all {end}"),
+        format!("MATCH (b:B) RETURN b.id ORDER BY b.nope {direction}, b.id {limit}"),
+    ]
+}
+
+/// The first rows of a sorted search, with and without an index to find them.
+#[test]
+fn an_index_never_changes_the_first_rows() {
+    let [plain, indexed] = [(); 2].map(|()| Database::in_memory().unwrap());
+    let both = |query: &str| {
+        let [a, b] = [&plain, &indexed].map(|database| {
+            let answer = database.run(query).map_err(|error| error.to_string());
+            answer.map(|answer| format!("{:?}", answer.rows))
+        });
+        assert_eq!(a, b, "{query}");
+    };
+    for index in [
+        "(n:A) ON (n.x)",
+        "(n:A) ON (n.y)",
+        "(n:B) ON (n.all)",
+        "(n:V) ON (n.x)",
+        "(n:V) ON (n.y)",
+    ] {
+        indexed.run(&format!("CREATE INDEX FOR {index}")).unwrap();
+    }
+    let long = "long".repeat(16);
+    let mut values: Vec<String> = VALUES.map(String::from).into();
+    values.extend(["b", "a", ""].map(|end| format!("'{long}{end}'")));
+    values.extend(["duration('P1M')", "duration('P30D')", "duration('P31D')"].map(String::from));
+    values.extend(["localtime('10:00')", "time('10:00Z')", "false", "['a']"].map(String::from));
+    for round in 0..3 {
+        for (i, value) in values.iter().enumerate() {
+            let id = round * 100 + i;
+            both(&format!(
+                "CREATE (a:A {{id: {id}, x: {value}, y: {}}})-[:R]->(:B {{id: {id}, all: {}}})",
+                i % 5,
+                id * 7 % 31
+            ));
+        }
+    }
+    both("MATCH (a:A {y: 3}) SET a:C");
+    // Every value once where it is the last one that is needed.
+    both("MATCH (a:A) WHERE a.x = a.x SET a:V");
+    let Value::Integer(count) = ask(&plain, "MATCH (a:V) RETURN count(a)") else {
+        panic!("a count is an integer")
+    };
+    for skip in 0..count {
+        for direction in ["", "DESC"] {
+            both(&format!(
+                "MATCH (a:V) RETURN a.id, a.x ORDER BY a.x {direction}, a.id SKIP {skip} LIMIT 1"
+            ));
+        }
+    }
+    // Those without a value are last, but only until every node has one.
+    for change in [
+        "RETURN 1",
+        "MATCH (b:B) WHERE b.id < 5 REMOVE b.all",
+        "MATCH (b:B) WHERE b.all IS NULL SET b.all = 'text'",
+        "MATCH (b:B {id: 7}) DETACH DELETE b",
+        "CREATE (:B {id: 1000})",
+        "MATCH (b:B {id: 1000}) SET b.all = -1",
+        "MATCH (b:B) WHERE b.id > 200 REMOVE b:B",
+    ] {
+        both(change);
+        for direction in ["", "DESC"] {
+            for limit in [
+                "LIMIT 1",
+                "LIMIT 4",
+                "SKIP 3 LIMIT 5",
+                "LIMIT 0",
+                "LIMIT 1000",
+            ] {
+                for query in sorted(direction, limit) {
+                    both(&query);
+                }
+            }
+        }
+    }
+    // Too few have a value for the limit, but the index does not know the others.
+    indexed.run("CREATE INDEX FOR (n:A) ON (n.rare)").unwrap();
+    both("MATCH (a:A) WHERE a.id < 3 SET a.rare = -a.id");
+    both("MATCH (a:A) RETURN a.id ORDER BY a.rare, a.id LIMIT 8");
+    // What changes while there is no index is counted by the next one.
+    let greatest = "MATCH (b:B) RETURN b.all ORDER BY b.all DESC LIMIT 2";
+    both(greatest);
+    indexed.run("DROP INDEX FOR (n:B) ON (n.all)").unwrap();
+    both("MATCH (b:B {id: 9}) REMOVE b.all");
+    indexed.run("CREATE INDEX FOR (n:B) ON (n.all)").unwrap();
+    both(greatest);
+    both("MATCH (b:B) WHERE b.all IS NULL DETACH DELETE b");
+
+    let mut transaction = indexed.begin().unwrap();
+    for (change, expected) in [
+        ("CREATE (:B {all: 1000})", Value::from(1000)),
+        (
+            "MATCH (b:B {all: 1000}) SET b.all = 2000",
+            Value::from(2000),
+        ),
+        ("CREATE (:B)", Value::Null),
+        (
+            "MATCH (b:B) WHERE b.all IS NULL DELETE b",
+            Value::from(2000),
+        ),
+    ] {
+        transaction.run(change).unwrap();
+        let answer = transaction.run("MATCH (b:B) RETURN b.all ORDER BY b.all DESC LIMIT 1");
+        assert_eq!(answer.unwrap().rows, [[expected]], "{change}");
+    }
 }

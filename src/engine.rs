@@ -9,7 +9,7 @@ use crate::codec::{Properties, RelationshipRecord};
 use crate::dense::QuickMap;
 use crate::error::{Error, ErrorKind, Result, failed};
 use crate::eval::{deleted, wrong_type};
-use crate::matcher::{Found, is_count, is_known};
+use crate::matcher::{ByProperty, Found, is_count, is_known};
 use crate::plan::{Aggregate, AggregateKind, Change, Expr, Pattern, Plan, Step};
 use crate::procedure::Procedure;
 use crate::store::{Direction, Graph};
@@ -197,6 +197,11 @@ impl<'t> Engine<'t> {
             if !matches!(stop, Stop::Group) {
                 stages.push(Stage::Rows(Vec::new()));
             }
+            if let (Stop::Sort(keys), [row]) = (&stop, &rows[..])
+                && self.read_in_order(&mut stages, row, keys, steps)?
+            {
+                rows.clear();
+            }
             for row in rows {
                 if !self.push(&mut stages, row)? {
                     break;
@@ -213,6 +218,51 @@ impl<'t> Engine<'t> {
                 Stop::Sort(keys) => rows = self.sort(rows, keys)?,
             }
         }
+    }
+
+    /// Fills the last stage with the rows that can be among the first ones after the sort,
+    /// if there is a limit and an index to find them. Returns false if it did not.
+    fn read_in_order<'p>(
+        &self,
+        stages: &mut [Stage<'p>],
+        row: &Row,
+        keys: &'p [(Expr, bool)],
+        steps: &[Step],
+    ) -> Result<bool> {
+        let [Stage::Match(pattern, false), rest @ ..] = stages else {
+            return Ok(false);
+        };
+        let [between @ .., Stage::Project(columns, true), Stage::Rows(_)] = &rest[..] else {
+            return Ok(false);
+        };
+        let mut width = pattern.width;
+        for stage in between {
+            let Stage::Match(pattern, _) = stage else {
+                return Ok(false);
+            };
+            width = pattern.width;
+        }
+        let Some(order) = ByProperty::new(keys, width, columns) else {
+            return Ok(false);
+        };
+        let most = match steps {
+            [Step::Limit(limit), ..] => self.row_count(limit)?,
+            [Step::Skip(skip), Step::Limit(limit), ..] => {
+                self.row_count(skip)?.saturating_add(self.row_count(limit)?)
+            }
+            _ => return Ok(false),
+        };
+        let is_found = self.matches_in_order(pattern, row, &order, most, &mut |row| {
+            self.push(rest, pattern.copy(row))?;
+            Ok(match rest {
+                [.., Stage::Rows(rows)] => rows.len() as u64,
+                _ => 0,
+            })
+        })?;
+        if !is_found && let [.., Stage::Rows(rows)] = rest {
+            rows.clear();
+        }
+        Ok(is_found)
     }
 
     /// Sends a row through the stages. Returns false when they need no more rows.

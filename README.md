@@ -81,7 +81,8 @@ A constraint is an index that also refuses a second node with the same value. It
 
 ## Limits
 
-- An index helps with `=`, `{id: 7}`, `<`, `<=`, `>`, `>=` and `IN`. `STARTS WITH` and `ORDER BY` read every node with the label.
+- An index helps with `=`, `{id: 7}`, `<`, `<=`, `>`, `>=`, `IN` and `STARTS WITH`. `ENDS WITH` and `CONTAINS` read every node with the label.
+- An index also finds the first rows of `ORDER BY p.name LIMIT 10`, if `p` is from the first `MATCH` of a query that starts with it. With `DESC`, nodes without a value come first, so every `Person` needs a name, or the query a condition such as `p.name < 'M'`. Without a limit, all rows are sorted.
 - Relationships have no property index.
 - One process can have the file open at a time. In it, any number of threads can read while one writes.
 - The file grows in large steps and keeps the space of what was deleted. `--compact` or `Database::compact` gives it back.
