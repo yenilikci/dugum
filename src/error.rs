@@ -6,12 +6,16 @@ pub(crate) type Result<T, E = Error> = std::result::Result<T, E>;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// The query is wrong, or its data does not allow it. Nothing was changed.
+    /// The query is wrong, or its data does not allow it. Nothing was changed, also not by
+    /// the queries before it in the same transaction.
     #[error(transparent)]
     Query(#[from] QueryError),
     /// Reading or writing the file failed. The transaction was not applied.
     #[error("storage failed: {0}")]
     Storage(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// A query of the transaction failed before, which has undone all of its changes.
+    #[error("an earlier query of the transaction failed, so all of its changes were undone")]
+    RolledBack,
     /// The file is a database, but not one that dugum made.
     #[error("the file is not a dugum database")]
     NotDugum,

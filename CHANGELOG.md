@@ -6,7 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
-- A property graph in one file, with a transaction for each query.
+- A property graph in one file, with a transaction for each query or for several together.
 - openCypher queries, including dates, times, durations and `CALL`.
 - Indexes on the properties of nodes, and constraints that keep values unique.
 - The `dugum` program, which runs queries, checks a file for damage and makes it smaller.

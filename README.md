@@ -6,7 +6,7 @@
 
 An embedded graph database: a property graph in one file, asked with openCypher queries. There is no server. Use it as a Rust library or from the command line.
 
-- **One file.** Every query is a transaction. Its changes are on the disk when the call returns, and after an error none of them are.
+- **One file.** Every query is a transaction. Its changes are on the disk when the call returns, and after an error none of them are. Several queries can share one transaction.
 - **openCypher.** dugum passes all 3897 scenarios of the [openCypher TCK](https://github.com/opencypher/openCypher/tree/main/tck), counted with every example. The test suite runs them each time.
 - **Tested against power cuts.** A test cuts the power of a simulated disk at every disk operation, also in the middle of a write, and checks that no confirmed transaction is lost.
 
@@ -52,6 +52,17 @@ for row in &answer.rows {
     println!("{}", row[0]);
 }
 ```
+
+Queries that belong together go into one transaction. Without the `commit`, or after an error, none of their changes stay:
+
+```rust
+let mut transaction = database.begin()?;
+transaction.run("MATCH (p:Person {name: 'Ada'}) SET p.points = p.points - 5")?;
+transaction.run("MATCH (p:Person {name: 'Charles'}) SET p.points = p.points + 5")?;
+transaction.commit()?;
+```
+
+This is also the fast way to make many small changes, as only the commit waits for the disk.
 
 Pass values from outside as parameters, never as part of the text. `Database::add_procedure` lets queries `CALL` your own Rust code.
 

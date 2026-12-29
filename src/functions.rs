@@ -279,9 +279,8 @@ macro_rules! clocks {
                     temporal::truncate(Type::$type, unit, &a[1], a.get(2), engine.now())
                 },
             },
-            // A query is one statement and one transaction, so these two are the same.
             clocks!(@now concat!($name, ".statement"), $type, |engine| engine.now()),
-            clocks!(@now concat!($name, ".transaction"), $type, |engine| engine.now()),
+            clocks!(@now concat!($name, ".transaction"), $type, |engine| engine.began()),
             clocks!(@now concat!($name, ".realtime"), $type, |engine| {
                 // The query must not have started after this.
                 engine.now();

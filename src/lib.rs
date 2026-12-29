@@ -3,7 +3,7 @@
 //!
 //! There is no server: a program opens the file with [`Database::open`] and asks it
 //! with [`Database::run`]. Every query is a transaction, and its changes are on the
-//! disk when the call returns.
+//! disk when the call returns. [`Database::begin`] puts several queries in one transaction.
 //!
 //! ```
 //! use dugum::{Database, Parameters, Value};
@@ -45,7 +45,7 @@ mod store;
 mod temporal;
 mod value;
 
-pub use database::{Answer, Database, Parameters};
+pub use database::{Answer, Database, Parameters, Transaction};
 pub use error::{Error, ErrorKind, QueryError};
 pub use temporal::{Date, DateTime, Duration, LocalDateTime, LocalTime, Time};
 pub use value::{Node, Path, Relationship, Value};

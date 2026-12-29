@@ -2211,3 +2211,175 @@ fn the_program_ends_quietly_when_nobody_reads_on() {
     assert!(output.status.success());
     assert_eq!(String::from_utf8(output.stderr).unwrap(), "");
 }
+
+const COUNT_NODES: &str = "MATCH (n) RETURN count(n)";
+
+#[test]
+fn a_transaction_is_there_after_its_commit_or_not_at_all() {
+    let folder = Folder::new();
+    let path = folder.0.join("graph");
+    {
+        let database = Database::open(&path).unwrap();
+        let mut transaction = database.begin().unwrap();
+        for i in 0..3 {
+            let parameters = Parameters::from([("i".to_owned(), Value::from(i))]);
+            transaction
+                .run_with("CREATE (:N {i: $i})", &parameters)
+                .unwrap();
+        }
+        let inside = transaction.run(COUNT_NODES).unwrap();
+        assert_eq!(inside.rows, [[Value::from(3)]]);
+        assert_eq!(
+            ask(&database, COUNT_NODES),
+            Value::from(0),
+            "nobody else sees them before the commit"
+        );
+        transaction.commit().unwrap();
+        assert_eq!(ask(&database, COUNT_NODES), Value::from(3));
+
+        let mut transaction = database.begin().unwrap();
+        transaction.run("MATCH (n) SET n.i = 7").unwrap();
+        transaction.run("CREATE (:N)").unwrap();
+        drop(transaction);
+        assert_eq!(ask(&database, COUNT_NODES), Value::from(3));
+        database.begin().unwrap().commit().unwrap();
+    }
+    let mut database = Database::open(&path).unwrap();
+    let values = "MATCH (n:N) WITH n.i AS i ORDER BY i RETURN collect(i)";
+    let expected: Vec<Value> = (0..3).map(Value::from).collect();
+    assert_eq!(ask(&database, values), Value::List(expected));
+    assert_eq!(database.check().unwrap(), [""; 0]);
+}
+
+#[test]
+fn a_query_that_fails_undoes_its_whole_transaction() {
+    let mut database = Database::in_memory().unwrap();
+    database
+        .add_procedure("test.panic() :: ()", |_| panic!("on purpose"))
+        .unwrap();
+    database
+        .run("CREATE CONSTRAINT FOR (n:N) REQUIRE (n.i) IS UNIQUE")
+        .unwrap();
+    for wrong in [
+        "RETURN",
+        "RETURN $missing",
+        "RETURN 1 / 0",
+        "UNWIND [1, 2, 0] AS i CREATE (:N {j: 1 / i})",
+        "CREATE (:N {i: 1})",
+        "MATCH (n:N) DELETE n",
+        "CREATE CONSTRAINT FOR (n:N) REQUIRE (n.i) IS UNIQUE",
+        "DROP INDEX FOR (n:N) ON (n.j)",
+        "CALL test.panic()",
+    ] {
+        let mut transaction = database.begin().unwrap();
+        transaction.run("CREATE (:N {i: 1})-[:R]->(:M)").unwrap();
+        transaction.run(wrong).expect_err(wrong);
+        // It has ended, so this does not wait for it.
+        assert_eq!(ask(&database, COUNT_NODES), Value::from(0), "{wrong}");
+        database.run("CREATE (n:M) DELETE n").unwrap();
+        let after = transaction.run("CREATE (:N)");
+        assert!(matches!(after, Err(Error::RolledBack)), "{wrong}");
+        let commit = transaction.commit();
+        assert!(matches!(commit, Err(Error::RolledBack)), "{wrong}");
+    }
+    assert_eq!(ask(&database, COUNT_NODES), Value::from(0));
+    assert_eq!(database.check().unwrap(), [""; 0]);
+}
+
+/// What is kept in memory between the queries has to follow each change.
+#[test]
+fn queries_answer_the_same_in_one_transaction() {
+    let queries = [
+        "MATCH (a:A)-[:R]->(b) RETURN count(*)",
+        "UNWIND range(0, 99) AS i CREATE (:A {i: i, k: i % 7})",
+        "MATCH (a:A {i: 5}) RETURN a.k",
+        "CREATE INDEX FOR (a:A) ON (a.i)",
+        "CREATE INDEX IF NOT EXISTS FOR (a:A) ON (a.i)",
+        "SHOW INDEXES",
+        "MATCH (a:A {i: 5}) RETURN a.k",
+        "MATCH (a:A) MATCH (b:A {i: a.i + 1}) CREATE (a)-[:R {k: a.k}]->(b)",
+        "MATCH (a:A)-[:R]->(b) RETURN count(*)",
+        "MATCH (a:A {i: 5})-[:R]->(b)-[:R]->(c) RETURN b.i, c.i",
+        "MATCH (a:A {i: 5}) SET a.i = 500, a.k = 'new'",
+        "MATCH (a:A {i: 5}) RETURN a.k",
+        "MATCH (a:A {i: 500})-[:R]->(b) RETURN a.k, b.i",
+        "MATCH (a:A) RETURN a.k AS k, count(*) AS n ORDER BY k",
+        "MATCH (a:A)-[r:R]->() WHERE a.i < 10 SET r.k = 'x'",
+        "MATCH ()-[r:R]->() RETURN r.k AS k, count(*) AS n ORDER BY k",
+        "MATCH (a:A) WHERE a.i > 90 SET a:B REMOVE a:A",
+        "MATCH (b:B) RETURN count(b), min(b.i)",
+        "MATCH (a:A) RETURN count(a), max(a.i)",
+        "MATCH (a:A {i: 7})-[r:R]->() DELETE r",
+        "MATCH (a:A {i: 7})-[:R]->(b) RETURN b",
+        "MATCH (a:A {i: 8}) DETACH DELETE a",
+        "MATCH (a:A)-[:R]->(b) RETURN count(*)",
+        "MERGE (a:A {i: 8}) ON CREATE SET a.made = true RETURN a.made",
+        "MERGE (a:A {i: 8}) ON MATCH SET a.made = false RETURN a.made",
+        "DROP INDEX FOR (a:A) ON (a.i)",
+        "MATCH (a:A) WHERE a.i IN [8, 9, 10] RETURN a.i AS i, a.made ORDER BY i",
+        // Long enough to run on a thread of its own.
+        "RETURN 1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1",
+    ];
+    let mut alone = Database::in_memory().unwrap();
+    let mut together = Database::in_memory().unwrap();
+    for _ in 0..2 {
+        let mut transaction = together.begin().unwrap();
+        for query in queries {
+            let expected = alone.run(query).unwrap();
+            assert_eq!(transaction.run(query).unwrap(), expected, "{query}");
+        }
+        transaction.commit().unwrap();
+        for database in [&mut alone, &mut together] {
+            assert_eq!(database.check().unwrap(), [""; 0]);
+        }
+        let all = "MATCH (n) OPTIONAL MATCH (n)-[r]->(m) RETURN n, r, m ORDER BY id(n), id(r)";
+        assert_eq!(together.run(all).unwrap(), alone.run(all).unwrap());
+    }
+}
+
+#[test]
+fn a_transaction_has_one_time_and_each_of_its_queries_another() {
+    let database = Database::in_memory().unwrap();
+    let mut transaction = database.begin().unwrap();
+    let query = "RETURN datetime.transaction(), datetime.statement(), datetime()";
+    let mut times = [(); 2].map(|()| {
+        thread::sleep(std::time::Duration::from_millis(2));
+        transaction.run(query).unwrap().rows.remove(0)
+    });
+    assert_eq!(times[0][0], times[1][0]);
+    assert_ne!(times[0][1], times[1][1]);
+    for time in &mut times {
+        assert_eq!(time[1], time[2]);
+        assert_ne!(time[0], time[1]);
+    }
+    let alone = "RETURN datetime.transaction() = datetime.statement()";
+    assert_eq!(ask(&database, alone), Value::from(true));
+}
+
+#[test]
+fn other_threads_wait_with_their_changes_for_a_transaction() {
+    let database = Database::in_memory().unwrap();
+    database.run("CREATE (:N {i: 0})").unwrap();
+    let add = "MATCH (n:N) SET n.i = n.i + 1";
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..25 {
+                    let mut transaction = database.begin().unwrap();
+                    transaction.run(add).unwrap();
+                    let odd = ask(&database, "MATCH (n:N) RETURN n.i % 3");
+                    assert_eq!(odd, Value::from(0), "half of a transaction is there");
+                    transaction.run(add).unwrap();
+                    transaction.run(add).unwrap();
+                    transaction.commit().unwrap();
+                }
+            });
+        }
+        scope.spawn(|| {
+            for _ in 0..25 {
+                database.run("MATCH (n:N) SET n.i = n.i + 3").unwrap();
+            }
+        });
+    });
+    assert_eq!(ask(&database, "MATCH (n:N) RETURN n.i"), Value::from(375));
+}

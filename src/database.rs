@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::fs;
 use std::io::ErrorKind as Io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -7,10 +8,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use redb::CompactionMode;
+use redb::{CompactionMode, WriteTransaction};
 
 use crate::ast::{IndexChange, Statement};
-use crate::engine::Engine;
+use crate::engine::{Engine, Row, clock};
 use crate::error::{Error, ErrorKind, QueryError, Result, failed, storage};
 use crate::lexer::{Spot, tokens};
 use crate::parser::parse;
@@ -129,6 +130,55 @@ impl Database {
     /// Fails if the query is wrong, if the data does not allow it, or if the file
     /// cannot be read or written.
     pub fn run_with(&self, query: &str, parameters: &Parameters) -> Result<Answer> {
+        self.run_in(None, query, parameters)
+    }
+
+    /// Starts a transaction, in which any number of queries succeed or fail together.
+    /// Waits until no other transaction writes.
+    ///
+    /// It also makes many small changes faster than [`Self::run`], as they wait for the
+    /// disk only once.
+    ///
+    /// ```
+    /// use dugum::{Database, Parameters, Value};
+    ///
+    /// # fn main() -> Result<(), dugum::Error> {
+    /// let database = Database::in_memory()?;
+    /// let mut transaction = database.begin()?;
+    /// for name in ["Ada", "Charles"] {
+    ///     let parameters = Parameters::from([("name".to_owned(), Value::from(name))]);
+    ///     transaction.run_with("CREATE (:Person {name: $name})", &parameters)?;
+    /// }
+    /// transaction.commit()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file cannot be read or written.
+    pub fn begin(&self) -> Result<Transaction<'_>> {
+        let mut transaction = no_panic(|| self.begin_write())?;
+        transaction.began = Some(clock());
+        Ok(transaction)
+    }
+
+    fn begin_write(&self) -> Result<Transaction<'_>> {
+        let inner = self.inner.begin_write().map_err(storage)?;
+        Ok(Transaction {
+            database: self,
+            open: Some((inner, self.shelf.begin_write())),
+            began: None,
+        })
+    }
+
+    /// Runs a query in `transaction`, or in one of its own.
+    fn run_in(
+        &self,
+        transaction: Option<&mut Transaction<'_>>,
+        query: &str,
+        parameters: &Parameters,
+    ) -> Result<Answer> {
         let plan = self.plans().get(query).cloned();
         let tokens = if plan.is_some() {
             Vec::new()
@@ -140,8 +190,8 @@ impl Database {
             .map_or(tokens.len() <= SHORT_QUERY, |plan| plan.depth <= FLAT_PLAN);
         let run = || {
             no_panic(|| match plan {
-                Some(plan) => self.run_plan(&plan, parameters),
-                None => self.run_tokens(query, tokens, parameters),
+                Some(plan) => self.run_plan(transaction, &plan, parameters),
+                None => self.run_tokens(transaction, query, tokens, parameters),
             })
         };
         if is_flat {
@@ -163,18 +213,36 @@ impl Database {
 
     fn run_tokens(
         &self,
+        transaction: Option<&mut Transaction<'_>>,
         query: &str,
         tokens: Vec<Spot>,
         parameters: &Parameters,
     ) -> Result<Answer> {
         let parsed = match parse(query, tokens)? {
             Statement::Query(parsed) => parsed,
-            Statement::ChangeIndex(change) => return self.change_index(&change),
-            Statement::ShowIndexes => return self.show_indexes(),
+            Statement::ChangeIndex(change) => {
+                if let Some(transaction) = transaction {
+                    transaction.change_index(&change)?;
+                } else {
+                    let mut transaction = self.begin_write()?;
+                    if transaction.change_index(&change)? {
+                        transaction.commit()?;
+                    }
+                }
+                return Ok(Answer::default());
+            }
+            Statement::ShowIndexes => {
+                if let Some(transaction) = transaction {
+                    return transaction
+                        .keep_open(|inner, kept| show_indexes(&Graph::write(inner, kept)?));
+                }
+                let snapshot = Arc::new(Snapshot::new(&self.inner)?);
+                return show_indexes(&Graph::read(snapshot, &RefCell::default()));
+            }
         };
         let plan = plan(&parsed, query, &self.procedures)?;
         if query.len() > LONGEST_KEPT_QUERY {
-            return self.run_plan(&plan, parameters);
+            return self.run_plan(transaction, &plan, parameters);
         }
         let plan = Arc::new(plan);
         let mut plans = self.plans();
@@ -183,10 +251,15 @@ impl Database {
         }
         plans.insert(query.to_owned(), plan.clone());
         drop(plans);
-        self.run_plan(&plan, parameters)
+        self.run_plan(transaction, &plan, parameters)
     }
 
-    fn run_plan(&self, plan: &Plan, parameters: &Parameters) -> Result<Answer> {
+    fn run_plan(
+        &self,
+        transaction: Option<&mut Transaction<'_>>,
+        plan: &Plan,
+        parameters: &Parameters,
+    ) -> Result<Answer> {
         if let Some(name) = plan
             .parameters
             .iter()
@@ -200,88 +273,24 @@ impl Database {
                 at_runtime: false,
             }));
         }
-        let rows = if plan.writes {
-            let transaction = self.inner.begin_write().map_err(storage)?;
-            let kept = RefCell::new(self.shelf.begin_write());
-            let rows = Engine::new(Graph::write(&transaction, &kept)?, parameters, plan.number)
-                .run(plan)?;
-            self.shelf.commit(transaction, kept.into_inner())?;
+        let rows = if let Some(transaction) = transaction {
+            transaction.run_plan(plan, parameters)?
+        } else if plan.writes {
+            let mut transaction = self.begin_write()?;
+            let rows = transaction.run_plan(plan, parameters)?;
+            transaction.commit()?;
             rows
         } else {
             let (snapshot, kept) = self.shelf.begin_read(&self.inner)?;
             let kept = RefCell::new(kept);
-            let rows = Engine::new(Graph::read(snapshot, &kept), parameters, plan.number).run(plan);
+            let graph = Graph::read(snapshot, &kept);
+            let rows = Engine::new(graph, parameters, plan.number, None).run(plan);
             self.shelf.put_back(kept.into_inner());
             rows?
         };
         Ok(Answer {
             columns: plan.columns.clone(),
             rows,
-        })
-    }
-
-    fn change_index(&self, change: &IndexChange) -> Result<Answer> {
-        let IndexChange {
-            label, property, ..
-        } = change;
-        let transaction = self.inner.begin_write().map_err(storage)?;
-        // Of what is kept, an index changes only the routes, but those of all queries.
-        let kept = RefCell::<Kept>::default();
-        let mut graph = Graph::write(&transaction, &kept)?;
-        let wanted = Index {
-            label: graph.make_name(label)?,
-            property: graph.make_name(property)?,
-            unique: change.unique,
-        };
-        let found = graph
-            .indexes
-            .iter()
-            .copied()
-            .find(|i| (i.label, i.property) == (wanted.label, wanted.property));
-        let problem = |code, message: &str| {
-            let message = format!("{message} for `{property}` of `{label}`");
-            Err(failed(ErrorKind::Semantic, code, message))
-        };
-        let exists = "IndexAlreadyExists";
-        let missing = "IndexNotFound";
-        match (found, change.create) {
-            (None, true) => graph.create_index(wanted)?,
-            (Some(found), false) if found == wanted => graph.drop_index(found)?,
-            (None, false) if change.lenient => return Ok(Answer::default()),
-            (None, false) => return problem(missing, "there is no index"),
-            // A constraint does all that an index does.
-            (Some(found), true) if change.lenient && (found.unique || !wanted.unique) => {
-                return Ok(Answer::default());
-            }
-            (Some(Index { unique: true, .. }), true) => {
-                return problem(exists, "there is already a constraint");
-            }
-            (Some(_), true) => return problem(exists, "there is already an index"),
-            (Some(Index { unique: true, .. }), false) => {
-                return problem(missing, "use DROP CONSTRAINT, as there is a constraint");
-            }
-            (Some(_), false) => {
-                return problem(missing, "use DROP INDEX, as there is only an index");
-            }
-        }
-        graph.finish()?;
-        self.shelf.commit(transaction, kept.into_inner())?;
-        Ok(Answer::default())
-    }
-
-    fn show_indexes(&self) -> Result<Answer> {
-        let kept = RefCell::default();
-        let graph = Graph::read(Arc::new(Snapshot::new(&self.inner)?), &kept);
-        let rows = graph.indexes.iter().map(|index| {
-            Ok(vec![
-                graph.name(index.label)?.into(),
-                graph.name(index.property)?.into(),
-                index.unique.into(),
-            ])
-        });
-        Ok(Answer {
-            columns: ["label", "property", "unique"].map(String::from).into(),
-            rows: rows.collect::<Result<_>>()?,
         })
     }
 
@@ -366,6 +375,165 @@ impl Database {
         found.extend(Graph::read(snapshot, &RefCell::default()).contradictions()?);
         Ok(found)
     }
+}
+
+/// Several queries that succeed or fail together, from [`Database::begin`].
+///
+/// Its queries see the changes of those before them. Other queries see none of them until
+/// [`Self::commit`] has returned. Without a commit, all changes are undone when this is
+/// dropped. A query that fails also undoes all of them, and ends the transaction.
+///
+/// Until it ends, queries outside of it can read, but those that write wait. On the thread
+/// that has the transaction, such a [`Database::run`] waits for ever.
+#[must_use = "without a commit, its changes are undone"]
+pub struct Transaction<'d> {
+    database: &'d Database,
+    /// `None` after a query failed.
+    open: Option<(WriteTransaction, Kept)>,
+    /// When it began, in nanoseconds since 1970. `None` if it is only for one query.
+    began: Option<i128>,
+}
+
+impl fmt::Debug for Transaction<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Transaction").finish_non_exhaustive()
+    }
+}
+
+impl Transaction<'_> {
+    /// Runs a query without parameters.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::run_with`].
+    pub fn run(&mut self, query: &str) -> Result<Answer> {
+        self.run_with(query, &Parameters::new())
+    }
+
+    /// Runs a query. Its changes are not on the disk before [`Self::commit`].
+    ///
+    /// # Errors
+    ///
+    /// Fails for the same reasons as [`Database::run_with`], and with
+    /// [`Error::RolledBack`] if a query failed before.
+    pub fn run_with(&mut self, query: &str, parameters: &Parameters) -> Result<Answer> {
+        let database = self.database;
+        let result = database.run_in(Some(self), query, parameters);
+        if result.is_err() {
+            self.roll_back();
+        }
+        result
+    }
+
+    /// Ends the transaction: when this returns, all of its changes are on the disk, and
+    /// after an error none of them are.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file cannot be written, or with [`Error::RolledBack`] if a query
+    /// failed.
+    pub fn commit(mut self) -> Result<()> {
+        let (inner, kept) = self.open.take().ok_or(Error::RolledBack)?;
+        no_panic(|| self.database.shelf.commit(inner, kept))
+    }
+
+    fn roll_back(&mut self) {
+        let open = self.open.take();
+        // Nothing of it is in the file, so there is nothing to do about an error.
+        let _ = no_panic(|| {
+            drop(open);
+            Ok(())
+        });
+    }
+
+    fn run_plan(&mut self, plan: &Plan, parameters: &Parameters) -> Result<Vec<Row>> {
+        let began = self.began;
+        self.keep_open(|inner, kept| {
+            let graph = Graph::write(inner, kept)?;
+            Engine::new(graph, parameters, plan.number, began).run(plan)
+        })
+    }
+
+    /// Runs something in the transaction, which ends if that fails or panics.
+    fn keep_open<T>(
+        &mut self,
+        run: impl FnOnce(&WriteTransaction, &RefCell<Kept>) -> Result<T>,
+    ) -> Result<T> {
+        let (inner, kept) = self.open.take().ok_or(Error::RolledBack)?;
+        let kept = RefCell::new(kept);
+        let result = run(&inner, &kept)?;
+        self.open = Some((inner, kept.into_inner()));
+        Ok(result)
+    }
+
+    fn change_index(&mut self, change: &IndexChange) -> Result<bool> {
+        self.keep_open(|inner, kept| change_index(Graph::write(inner, kept)?, change))
+    }
+}
+
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        self.roll_back();
+    }
+}
+
+/// Returns whether it changed something.
+fn change_index(mut graph: Graph<'_>, change: &IndexChange) -> Result<bool> {
+    let IndexChange {
+        label, property, ..
+    } = change;
+    let wanted = Index {
+        label: graph.make_name(label)?,
+        property: graph.make_name(property)?,
+        unique: change.unique,
+    };
+    let found = graph
+        .indexes
+        .iter()
+        .copied()
+        .find(|i| (i.label, i.property) == (wanted.label, wanted.property));
+    let problem = |code, message: &str| {
+        let message = format!("{message} for `{property}` of `{label}`");
+        Err(failed(ErrorKind::Semantic, code, message))
+    };
+    let exists = "IndexAlreadyExists";
+    let missing = "IndexNotFound";
+    match (found, change.create) {
+        (None, true) => graph.create_index(wanted)?,
+        (Some(found), false) if found == wanted => graph.drop_index(found)?,
+        (None, false) if change.lenient => return Ok(false),
+        (None, false) => return problem(missing, "there is no index"),
+        // A constraint does all that an index does.
+        (Some(found), true) if change.lenient && (found.unique || !wanted.unique) => {
+            return Ok(false);
+        }
+        (Some(Index { unique: true, .. }), true) => {
+            return problem(exists, "there is already a constraint");
+        }
+        (Some(_), true) => return problem(exists, "there is already an index"),
+        (Some(Index { unique: true, .. }), false) => {
+            return problem(missing, "use DROP CONSTRAINT, as there is a constraint");
+        }
+        (Some(_), false) => {
+            return problem(missing, "use DROP INDEX, as there is only an index");
+        }
+    }
+    graph.finish()?;
+    Ok(true)
+}
+
+fn show_indexes(graph: &Graph<'_>) -> Result<Answer> {
+    let rows = graph.indexes.iter().map(|index| {
+        Ok(vec![
+            graph.name(index.label)?.into(),
+            graph.name(index.property)?.into(),
+            index.unique.into(),
+        ])
+    });
+    Ok(Answer {
+        columns: ["label", "property", "unique"].map(String::from).into(),
+        rows: rows.collect::<Result<_>>()?,
+    })
 }
 
 /// Some damage makes redb panic, which must not end the program that uses the file. The
@@ -549,7 +717,7 @@ mod tests {
                 let kept = RefCell::new(Kept::without_room());
                 let (snapshot, _) = database.shelf.begin_read(&database.inner).unwrap();
                 let graph = Graph::read(snapshot, &kept);
-                let rows = Engine::new(graph, &parameters, plan.number)
+                let rows = Engine::new(graph, &parameters, plan.number, None)
                     .run(&plan)
                     .unwrap();
                 assert!(!rows.is_empty(), "{query}");

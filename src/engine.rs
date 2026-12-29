@@ -22,6 +22,8 @@ pub(crate) struct Engine<'t> {
     pub(crate) parameters: &'t BTreeMap<String, Value>,
     /// When the query first asked for the time, in nanoseconds since 1970.
     now: OnceCell<i128>,
+    /// When its transaction began, if that has several queries.
+    began: Option<i128>,
     /// Routes that were already found, by the address of their pattern.
     /// The number of the plan that it runs.
     pub(crate) plan: u64,
@@ -81,11 +83,13 @@ impl<'t> Engine<'t> {
         graph: Graph<'t>,
         parameters: &'t BTreeMap<String, Value>,
         plan: u64,
+        began: Option<i128>,
     ) -> Self {
         Self {
             graph,
             parameters,
             now: OnceCell::new(),
+            began,
             plan,
             deleted_nodes: HashSet::new(),
             deleted_kinds: HashMap::new(),
@@ -95,6 +99,11 @@ impl<'t> Engine<'t> {
     /// The time of the query, which stays the same while it runs.
     pub(crate) fn now(&self) -> i128 {
         *self.now.get_or_init(clock)
+    }
+
+    /// The time of the transaction, which is that of the query if it is the only one.
+    pub(crate) fn began(&self) -> i128 {
+        self.began.unwrap_or_else(|| self.now())
     }
 
     /// Runs the whole plan and stores its changes in the transaction.
