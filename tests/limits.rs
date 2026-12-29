@@ -11,9 +11,11 @@ fn survives(query: &str) -> bool {
         let run = || {
             let database = Database::in_memory().unwrap();
             database.run("CREATE (:N)-[:R]->(:N)").unwrap();
-            let Ok(answer) = database.run(query) else {
+            if database.run(query).is_err() {
                 return false;
-            };
+            }
+            // Its plan is ready now, which is another way to choose the stack.
+            let answer = database.run(query).unwrap();
             assert_eq!(answer.clone(), answer);
             answer
                 .rows
@@ -59,6 +61,13 @@ fn deeply_nested_queries_are_answered_or_refused() {
         ],
         ["MATCH (n) RETURN ", "[(n)--() | ", "1", "]", ""],
         ["MATCH (n) WHERE ", "(NOT ", "(n)--()", ")", " RETURN n"],
+        [
+            "MATCH (n) WHERE ",
+            "(false OR ",
+            "(n)--()",
+            ")",
+            " RETURN n",
+        ],
     ] {
         assert!(survives(&nest(45, parts)), "{parts:?} is refused too early");
         // Close to the limit, whichever side of it.
@@ -117,6 +126,7 @@ fn queries_with_many_clauses_are_answered_or_refused() {
         ["", "MATCH (:N)-->(n) WITH 1 AS a ", "RETURN a", "", ""],
         ["", "OPTIONAL MATCH (:Q) ", "RETURN 1", "", ""],
         ["MATCH (:N)-->()", ", (:N)-->()", " RETURN 1", "", ""],
+        ["MATCH (n)-->() MATCH (n)", ", (n)", " RETURN 1", "", ""],
         ["", "MERGE (:M) WITH 1 AS a ", "RETURN a", "", ""],
         ["RETURN 1 AS a", " UNION RETURN 1 AS a", "", "", ""],
         // Puts the value of the clause before into a list.

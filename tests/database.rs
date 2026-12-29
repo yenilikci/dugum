@@ -1,5 +1,5 @@
-//! What the TCK does not cover: files, transactions, threads, procedures and the
-//! functions that it never calls.
+//! What the TCK does not cover: files, transactions, threads, procedures, the program,
+//! the messages of errors and the functions that it never calls.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -397,6 +397,11 @@ fn an_index_never_changes_an_answer() {
                 format!("UNWIND [{value}, {other}] AS v MATCH (n:A {{x: v}}) RETURN n, v"),
                 format!("UNWIND [{value}, 1] AS v OPTIONAL MATCH (n:B {{x: v}}) RETURN n, v"),
                 format!("MATCH (n:A) WHERE n.x < {value} RETURN n"),
+                format!("MATCH (n:A) WHERE n.x > {value} RETURN count(n), sum(n.y)"),
+                format!("MATCH (n:A) WHERE {value} < n.x < n.y RETURN count(n)"),
+                format!("MATCH (n:A) WHERE n.x <= {value} RETURN n.z, count(*), min(n.y)"),
+                format!("MATCH (n:A) WHERE n.x IN [{value}, null, 1] RETURN count(n.y)"),
+                format!("MATCH (n:A) WHERE {other} < n.x < {value} AND n.y > 3 RETURN count(n)"),
                 format!("MATCH (n:A) WHERE {value} <= n.x RETURN n"),
                 format!("MATCH (n:A) WHERE n.x > {value} AND n.x <= {other} RETURN n"),
                 format!("MATCH (n:A) WHERE {value} > n.x >= {other} RETURN n"),
@@ -511,6 +516,307 @@ fn a_query_sees_the_changes_of_the_queries_before_it() {
 }
 
 #[test]
+fn a_query_never_reads_an_old_property() {
+    let sum = "MATCH (n:N) RETURN sum(n.i)";
+    for (change, after) in [
+        ("MATCH (n:N {i: 1}) SET n.i = 10", 15),
+        ("MATCH (n:N {i: 1}) SET n += {i: 20}", 25),
+        ("MATCH (n:N {i: 2}) SET n = {}", 4),
+        ("MATCH (n:N {i: 2}) REMOVE n.i", 4),
+        ("MATCH (n:N {i: 3}) DETACH DELETE n", 3),
+        ("CREATE (:N {i: 4})", 10),
+    ] {
+        let database = small_graph();
+        for _ in 0..2 {
+            assert_eq!(ask(&database, sum), 6.into());
+        }
+        refusal(
+            &database,
+            &format!("{change} WITH 1 AS one RETURN toInteger([one])"),
+        );
+        assert_eq!(ask(&database, sum), 6.into(), "{change}");
+        // In the query that changes it, and in the next one.
+        let query = format!(
+            "MATCH (n:N) WITH sum(n.i) AS before {change} \
+            WITH DISTINCT before MATCH (n:N) RETURN before, sum(n.i)"
+        );
+        let answer = database.run(&query).unwrap();
+        assert_eq!(answer.rows, [[6.into(), after.into()]], "{change}");
+        assert_eq!(ask(&database, sum), after.into(), "{change}");
+    }
+}
+
+#[test]
+fn a_query_that_ran_before_follows_what_changed_since() {
+    let mut database = small_graph();
+    // With fewer nodes, no index would be used.
+    database
+        .run("UNWIND range(100, 130) AS i CREATE (:N {i: i})")
+        .unwrap();
+    let find = "MATCH (n:N {i: $i}) RETURN count(n)";
+    let count = |database: &Database, i: i64| {
+        let parameters = Parameters::from([("i".to_owned(), Value::from(i))]);
+        database.run_with(find, &parameters).unwrap().rows[0][0].clone()
+    };
+    assert_eq!(
+        (count(&database, 1), count(&database, 4)),
+        (1.into(), 0.into())
+    );
+    for change in [
+        "CREATE (:N {i: 4})",
+        "CREATE INDEX FOR (n:N) ON (n.i)",
+        "DROP INDEX FOR (n:N) ON (n.i)",
+        "CREATE CONSTRAINT FOR (n:N) REQUIRE (n.i) IS UNIQUE",
+    ] {
+        database.run(change).unwrap();
+        assert_eq!(
+            (count(&database, 1), count(&database, 4)),
+            (1.into(), 1.into()),
+            "{change}"
+        );
+    }
+    assert_eq!(database.check().unwrap(), [""; 0]);
+    assert_eq!(count(&database, 4), 1.into());
+    // The parameters are checked each time.
+    assert_eq!(
+        refusal(&database, find),
+        (ErrorKind::ParameterMissing, "MissingParameter")
+    );
+
+    for answer in [1, 2] {
+        database
+            .add_procedure("t.f() :: (x :: INTEGER?)", move |_| {
+                Ok(vec![vec![Value::from(answer)]])
+            })
+            .unwrap();
+        assert_eq!(ask(&database, "CALL t.f() YIELD x RETURN x"), answer.into());
+    }
+}
+
+#[test]
+fn an_index_that_was_read_before_follows_what_changed_since() {
+    let database = Database::in_memory().unwrap();
+    database.run("CREATE INDEX FOR (n:N) ON (n.i)").unwrap();
+    // One value has more nodes than are kept for a key.
+    database
+        .run("UNWIND range(1, 200) AS i CREATE (:N {i: CASE WHEN i <= 40 THEN 0 ELSE i END})")
+        .unwrap();
+    let count = |i: i64| {
+        let query = format!("MATCH (n:N {{i: {i}}}) RETURN count(n)");
+        ask(&database, &query)
+    };
+    for _ in 0..2 {
+        assert_eq!([0, 50, 60, 500].map(count), [40, 1, 1, 0].map(Value::from));
+    }
+    let change = "MATCH (n:N {i: 50}) SET n.i = 500 WITH n \
+        MATCH (old:N) WHERE old.i IN [50, 500] RETURN count(old)";
+    refusal(&database, &format!("{change} / 0"));
+    assert_eq!([50, 500].map(count), [1, 0].map(Value::from));
+    let query = "MATCH (n:N {i: 50}) SET n.i = 500 WITH n \
+        OPTIONAL MATCH (old:N {i: 50}) WITH n, count(old) AS before \
+        MATCH (new:N {i: 500}) RETURN before, count(new)";
+    let answer = database.run(query).unwrap();
+    assert_eq!(answer.rows, [[Value::from(0), 1.into()]]);
+    for _ in 0..2 {
+        assert_eq!([0, 50, 60, 500].map(count), [40, 0, 1, 1].map(Value::from));
+    }
+}
+
+#[test]
+fn a_file_can_be_opened_again_after_a_query_that_reads() {
+    let folder = Folder::new();
+    let path = folder.0.join("graph");
+    for count in 0..3 {
+        let database = Database::open(&path).unwrap();
+        assert_eq!(ask(&database, "MATCH (n) RETURN count(n)"), count.into());
+        database.run("CREATE ()").unwrap();
+        assert_eq!(
+            ask(&database, "MATCH (n) RETURN count(n)"),
+            (count + 1).into()
+        );
+    }
+}
+
+/// A graph with loops, with several relationships between the same nodes, and with nodes
+/// that have different labels, no label or no property.
+fn tangled_graph(seed: u64) -> Database {
+    let database = Database::in_memory().unwrap();
+    let mut random = seed;
+    let mut next = |limit: u64| {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        random % limit
+    };
+    for i in 0..14 {
+        let labels = ["", ":A", ":B", ":A:B"][usize::try_from(next(4)).unwrap()];
+        let k =
+            ["", "k: 1", "k: 1.0", "k: 2", "k: 'x'", "k: 258"][usize::try_from(next(6)).unwrap()];
+        let comma = if k.is_empty() { "" } else { ", " };
+        database
+            .run(&format!("CREATE ({labels} {{i: {i}{comma}{k}}})"))
+            .unwrap();
+    }
+    for _ in 0..90 {
+        let (a, b, kind) = (
+            next(14),
+            next(14),
+            ["R", "S"][usize::try_from(next(2)).unwrap()],
+        );
+        let query = format!("MATCH (a {{i: {a}}}), (b {{i: {b}}}) CREATE (a)-[:{kind}]->(b)");
+        database.run(&query).unwrap();
+    }
+    database
+}
+
+#[test]
+fn counts_are_the_number_of_rows() {
+    let patterns = [
+        "(a)-->(b)",
+        "(a:A)-->(b:B)",
+        "(a)--(b:A:B)",
+        "(a)-[:R]->(b)<-[:R]-(c)",
+        "(a:A)-[:R]->(b)-[:S]-(c:B)",
+        "(a)-->(b)-->(a)",
+        "(a)--(b)--(a)",
+        "(a)-->(b)-->(c)-->(a)",
+        "(a:A)-[:R]->(b)-->(c:B)-[:R]->(a)",
+        "(a)<--(b)-->(c)<--(a)",
+        "(a)--(b)--(c)--(a)",
+        "(a)-->(b)-->(c), (a)-->(c)",
+        "(a)-->(b), (a)-->(b)-->(b)",
+        "(a)-->(a)-->(b)",
+        "(a {i: 3})-->(b)-->(c)-->(d)",
+        "(a)-->(b {k: 1})-->(c)-->(a)",
+        "(a)-[:R*1..2]->(b)-->(c)",
+        "(a)-[:R|S]->(b)-->(c)",
+        "(a)-[:NONE]->(b)",
+        "(a), (b)-->(c:A)",
+    ];
+    for seed in [1, 2, 3] {
+        let database = tangled_graph(seed);
+        // The second time, more is kept in memory.
+        for pattern in patterns.iter().chain(&patterns) {
+            let rows = ask(
+                &database,
+                &format!("MATCH {pattern} WITH a, b RETURN count(*)"),
+            );
+            for counted in ["*", "b", "a.i", "a"] {
+                let query = format!("MATCH {pattern} RETURN count({counted})");
+                assert_eq!(ask(&database, &query), rows, "{query}");
+            }
+            let grouped = |query: &str| {
+                database
+                    .run(&format!("MATCH {pattern} {query}"))
+                    .unwrap()
+                    .rows
+            };
+            assert_eq!(
+                grouped("RETURN a.k AS k, count(b) AS n, count(a.k) AS m ORDER BY k, n"),
+                grouped("WITH a.k AS k, b RETURN k, count(b) AS n, count(k) AS m ORDER BY k, n"),
+                "{pattern}"
+            );
+            for (key, results) in [
+                ("b.k", "count(*)"),
+                (
+                    "0",
+                    "count(DISTINCT b.k), count(DISTINCT b.i), count(DISTINCT b)",
+                ),
+                (
+                    "a.k",
+                    "sum(b.i), avg(b.i), min(b.k), max(b.i), count(b.k), count(*)",
+                ),
+                ("a.i", "collect(b.i), collect(DISTINCT b.k), sum(a.i)"),
+                ("b.i", "count(a.k), sum(b.i), collect(a.i)"),
+                ("a.i + b.i", "count(*), percentileDisc(b.i, 0.5)"),
+            ] {
+                assert_eq!(
+                    grouped(&format!("RETURN {key} AS k, {results} ORDER BY k")),
+                    grouped(&format!(
+                        "WITH a, b RETURN {key} AS k, {results} ORDER BY k"
+                    )),
+                    "{pattern} {key} {results}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn nodes_are_grouped_like_rows() {
+    let database = tangled_graph(5);
+    for pattern in [
+        "(n)",
+        "(n:A)",
+        "(n:A:B)",
+        "(n:NONE)",
+        "(n) WHERE n.i > 4",
+        "(n) WHERE false",
+    ] {
+        for results in [
+            "count(*)",
+            "count(n)",
+            "count(n.k)",
+            "sum(n.i)",
+            "count(DISTINCT n.k)",
+        ] {
+            for _ in 0..2 {
+                let grouped = |query: String| database.run(&query).unwrap().rows;
+                assert_eq!(
+                    grouped(format!(
+                        "MATCH {pattern} RETURN n.k AS k, {results} AS x ORDER BY k"
+                    )),
+                    grouped(format!(
+                        "MATCH {pattern} WITH n, 0 AS o RETURN n.k AS k, {results} AS x ORDER BY k"
+                    )),
+                    "{pattern} {results}"
+                );
+            }
+        }
+    }
+    // Numbers that are far apart are different groups, below zero as well.
+    let numbers = "UNWIND [2, 258, -254, 2, 9223372036854775807, -1, 255] AS x CREATE (:X {x: x})";
+    database.run(numbers).unwrap();
+    let groups = database.run("MATCH (n:X) RETURN n.x AS x, count(*) AS c ORDER BY x");
+    let groups: Vec<_> = groups
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|row| (row[0].clone(), row[1].clone()))
+        .collect();
+    let expected = [
+        (-254, 1),
+        (-1, 1),
+        (2, 2),
+        (255, 1),
+        (258, 1),
+        (i64::MAX, 1),
+    ];
+    assert_eq!(
+        groups,
+        expected.map(|(x, c): (i64, i64)| (x.into(), c.into()))
+    );
+    // A chance is taken once for each row, not once for all rows of a node.
+    let random = "MATCH (a)--(b)--(c) WHERE a.i = 0 RETURN rand() < 0.5 AS k, count(c) AS n";
+    assert_eq!(database.run(random).unwrap().rows.len(), 2);
+}
+
+#[test]
+fn equal_numbers_are_one_group() {
+    let database = Database::in_memory().unwrap();
+    for list in ["[1, 1.0, 2, 1]", "[1.0, 1, 1, 2]"] {
+        let query = format!("UNWIND {list} AS x WITH x, count(x) AS c RETURN collect(c)");
+        assert_eq!(
+            ask(&database, &query),
+            Value::List(vec![3.into(), 1.into()]),
+            "{list}"
+        );
+    }
+    let distinct = "UNWIND [1, 2, 1.0, 1, 'x', 2, null, 3.5] AS x RETURN count(DISTINCT x)";
+    assert_eq!(ask(&database, distinct), 4.into());
+}
+
+#[test]
 fn threads_see_their_own_changes_at_once() {
     // In a file, a commit takes long enough for others to start while it runs.
     let folder = Folder::new();
@@ -528,7 +834,9 @@ fn threads_see_their_own_changes_at_once() {
                 let count = format!("{find}-[:R]->(:N)-[:R]->(:N) RETURN count(*)");
                 let wrong = (1..=30).find(|steps| {
                     database.run(&change).unwrap();
-                    ask(database, &count) != Value::from(*steps)
+                    let right = ask(database, &count) == Value::from(*steps);
+                    database.run(&format!("{find} SET h.n = {steps}")).unwrap();
+                    !right || ask(database, &format!("{find} RETURN h.n")) != Value::from(*steps)
                 });
                 running.fetch_sub(1, Ordering::Relaxed);
                 assert_eq!(wrong, None);
@@ -540,6 +848,7 @@ fn threads_see_their_own_changes_at_once() {
                     &database,
                     "MATCH (:Hub)-[:R]->(:N)-[:R]->(:N) RETURN count(*)",
                 );
+                ask(&database, "MATCH (h:Hub) RETURN sum(h.n)");
             }
         });
     });
@@ -792,4 +1101,1031 @@ fn dates_and_durations_are_read_and_written() {
     let [first, second] = ["+02:00", "+01:00"].map(|o| twice(o).parse::<DateTime>().unwrap());
     assert!(first < second && first.local() == second.local());
     assert!(twice("+03:00").parse::<DateTime>().is_err());
+}
+
+/// Runs each query, which has to end with an error that has this code and these words.
+fn refuse_all(database: &Database, queries: &[(&str, &str, &str)]) {
+    for (query, code, words) in queries {
+        match database.run(query) {
+            Err(Error::Query(error)) => {
+                assert_eq!(error.code, *code, "{query}");
+                let text = error.to_string();
+                assert!(text.contains(words), "{query}: {text}");
+            }
+            other => panic!("{query}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_query_that_cannot_be_read_says_where() {
+    let database = Database::in_memory().unwrap();
+    let unexpected = "UnexpectedSyntax";
+    refuse_all(
+        &database,
+        &[
+            (
+                "RETURN 1 /* a",
+                unexpected,
+                "comment does not end, at line 1, column 10",
+            ),
+            (
+                "RETURN 1 AS `a",
+                unexpected,
+                "this name has no closing `, at line 1, column 13",
+            ),
+            (
+                "RETURN\n 'a",
+                unexpected,
+                "this string does not end, at line 2, column 2",
+            ),
+            ("RETURN $", unexpected, "a parameter needs a name after `$`"),
+            ("RETURN '\\q'", unexpected, "unknown escape in a string"),
+            (
+                "RETURN '\\uD800'",
+                "InvalidUnicodeLiteral",
+                "invalid unicode escape",
+            ),
+            (
+                "RETURN 99999999999999999999",
+                "IntegerOverflow",
+                "too large for an integer",
+            ),
+            (
+                "RETURN 1e999",
+                "FloatingPointOverflow",
+                "too large for a float",
+            ),
+            ("RETURN #", unexpected, "unexpected character '#'"),
+            (
+                "FOO",
+                unexpected,
+                "expected a clause such as MATCH, CREATE or RETURN, found `FOO`",
+            ),
+            (
+                "OPTIONAL RETURN 1",
+                unexpected,
+                "expected MATCH, found `RETURN`",
+            ),
+            (
+                "MATCH (n) SET 1 = 2",
+                unexpected,
+                "a variable or a property before `=`",
+            ),
+            (
+                "MATCH (n) REMOVE n",
+                unexpected,
+                "expected a property or a label",
+            ),
+            (
+                "RETURN [1][]",
+                unexpected,
+                "expected an expression, found `]`",
+            ),
+            (
+                "RETURN CASE 1 END",
+                unexpected,
+                "expected WHEN, found `END`",
+            ),
+            (
+                "RETURN CASE WHEN true THEN 1",
+                unexpected,
+                "expected END, found the end of the query",
+            ),
+            (
+                "RETURN 1 2",
+                unexpected,
+                "expected the end of the query, found `2`",
+            ),
+            ("RETURN (n)-->()", unexpected, "a pattern is a condition"),
+            ("RETURN abs(DISTINCT 1)", unexpected, "`abs` is not one"),
+        ],
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines, reason = "most of it is a table of queries")]
+fn a_query_without_a_meaning_is_refused_before_it_runs() {
+    let database = Database::in_memory().unwrap();
+    let composition = "InvalidClauseComposition";
+    let arguments = "InvalidNumberOfArguments";
+    let conflict = "VariableTypeConflict";
+    refuse_all(
+        &database,
+        &[
+            (
+                "RETURN 1 RETURN 2",
+                composition,
+                "RETURN has to be the last clause",
+            ),
+            (
+                "MATCH (n)",
+                composition,
+                "has to end with RETURN or with a change",
+            ),
+            (
+                "RETURN 1 AS a UNION RETURN 1 AS a UNION ALL RETURN 1 AS a",
+                composition,
+                "cannot be mixed",
+            ),
+            (
+                "RETURN 1 AS a UNION RETURN 1 AS b",
+                "DifferentColumnsInUnion",
+                "same column names",
+            ),
+            (
+                "RETURN 1 AS a, 2 AS a",
+                "ColumnNameConflict",
+                "two columns have the name `a`",
+            ),
+            ("RETURN *", "NoVariablesInScope", "`*`"),
+            ("WITH 1 RETURN 1", "NoExpressionAlias", "`1` needs a name"),
+            ("RETURN abs()", arguments, "`abs`"),
+            ("RETURN count(1, 2)", arguments, "`count`"),
+            (
+                "RETURN foo(1)",
+                "UnknownFunction",
+                "there is no function `foo`",
+            ),
+            (
+                "RETURN count(count(*))",
+                "NestedAggregation",
+                "cannot contain another",
+            ),
+            (
+                "MATCH (n) WHERE count(*) > 1 RETURN n",
+                "InvalidAggregation",
+                "only be used in WITH and RETURN",
+            ),
+            (
+                "WITH 1 AS x SET x.a = 1",
+                "InvalidArgumentType",
+                "only nodes and relationships",
+            ),
+            (
+                "WITH 1 AS x SET x:A",
+                "InvalidArgumentType",
+                "only nodes and relationships",
+            ),
+            (
+                "MATCH (n) DELETE 1",
+                "InvalidArgumentType",
+                "can be deleted",
+            ),
+            (
+                "WITH 1 AS x MATCH (x) RETURN x",
+                conflict,
+                "`x` is already something else",
+            ),
+            ("WITH [1] AS x MATCH (x) RETURN x", conflict, "`x`"),
+            ("WITH {} AS x MATCH (x) RETURN x", conflict, "`x`"),
+            ("MATCH p = () MATCH (p) RETURN p", conflict, "`p`"),
+            ("MATCH ()-[n]->() MATCH (n) RETURN n", conflict, "`n`"),
+            (
+                "MATCH (n) CREATE (n)",
+                "VariableAlreadyBound",
+                "`n` already has a value",
+            ),
+            (
+                "CREATE ()-[]->()",
+                "NoSingleRelationshipType",
+                "exactly one type",
+            ),
+            (
+                "CREATE ()-[:R]-()",
+                "RequiresDirectedRelationship",
+                "needs a direction",
+            ),
+            (
+                "CREATE ()-[:R*2]->()",
+                "CreatingVarLength",
+                "cannot be created",
+            ),
+            (
+                "RETURN 1 LIMIT -1",
+                "NegativeIntegerArgument",
+                "cannot be negative",
+            ),
+            (
+                "RETURN 1 LIMIT 1.5",
+                "InvalidArgumentType",
+                "need an integer",
+            ),
+            (
+                "MATCH (n) RETURN 1 SKIP n.x",
+                "NonConstantExpression",
+                "cannot depend on the rows",
+            ),
+            (
+                "CALL foo()",
+                "ProcedureNotFound",
+                "there is no procedure `foo`",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_value_of_the_wrong_type_ends_the_query() {
+    let database = Database::in_memory().unwrap();
+    // From a list with different values, the types are only known when the query runs.
+    let kind = "InvalidArgumentType";
+    let range = "NumberOutOfRange";
+    for (value, result, code, words) in [
+        ("'a'", "-v", kind, "expected a number, found a string"),
+        ("true", "+v", kind, "expected a number, found a boolean"),
+        ("true", "v + 1", kind, "expected a number, found a boolean"),
+        ("true", "1 - v", kind, "expected a number, found a boolean"),
+        ("'a'", "2 ^ v", kind, "expected a number, found a string"),
+        (
+            "0",
+            "NOT v",
+            kind,
+            "expected true or false, found an integer",
+        ),
+        ("0", "v.x", kind, "an integer has no property `x`"),
+        ("0", "v:B", kind, "expected a node, found an integer"),
+        (
+            "0",
+            "[x IN v | x]",
+            kind,
+            "expected a list, found an integer",
+        ),
+        ("0", "any(x IN v WHERE true)", kind, "expected a list"),
+        ("0", "1 IN v", kind, "expected a list, found an integer"),
+        ("0", "v[0]", kind, "expected a list or a map"),
+        (
+            "'a'",
+            "[1][v..]",
+            kind,
+            "expected an integer, found a string",
+        ),
+        (
+            "'a'",
+            "[1][v]",
+            "ListElementAccessByNonInteger",
+            "not a string",
+        ),
+        (
+            "{a: 1}",
+            "v[0]",
+            "MapElementAccessByNonString",
+            "not an integer",
+        ),
+        ("9223372036854775807", "v + 1", range, "does not fit"),
+        ("9223372036854775807", "v * 2", range, "does not fit"),
+        ("-9223372036854775808", "v - 1", range, "does not fit"),
+        ("-9223372036854775808", "-v", range, "does not fit"),
+        ("-9223372036854775808", "v / -1", range, "does not fit"),
+        ("-9223372036854775808", "abs(v)", range, "too large"),
+        ("0", "1 / v", "DivisionByZero", "division by zero"),
+        ("0", "1 % v", "DivisionByZero", "division by zero"),
+        ("0", "range(1, 5, v)", range, "cannot be 0"),
+        (
+            "9223372036854775807",
+            "range(1, v)",
+            range,
+            "at most 10000000 numbers",
+        ),
+        ("'a'", "range(1, v)", kind, "not a string"),
+        ("'a'", "left(v, -1)", range, "negative"),
+        (
+            "'a'",
+            "date(v)",
+            "InvalidArgumentValue",
+            "`a` is not a date",
+        ),
+        (
+            "0",
+            "date(v)",
+            kind,
+            "expected a date or a time, not an integer",
+        ),
+        ("0", "duration(v)", kind, "does not take an integer"),
+        ("0", "keys(v)", kind, "not an integer"),
+        ("0", "properties(v)", kind, "not an integer"),
+        ("2", "percentileCont(1, v)", range, "from 0 to 1"),
+    ] {
+        let query = format!("UNWIND [{value}, null] AS v RETURN {result}");
+        refuse_all(&database, &[(&query, code, words)]);
+    }
+}
+
+#[test]
+fn a_function_that_refuses_a_value_names_itself() {
+    let database = Database::in_memory().unwrap();
+    for call in [
+        "id(#)",
+        "startNode(#)",
+        "endNode(#)",
+        "nodes(#)",
+        "relationships(#)",
+        "length(#)",
+        "size(#)",
+        "reverse(#)",
+        "head(#)",
+        "last(#)",
+        "tail(#)",
+        "labels(#)",
+        "type(#)",
+        "toUpper(#)",
+        "split(#, 'a')",
+        "toBoolean(#)",
+        "abs(#)",
+        "sqrt(#)",
+        "atan2(#, 1)",
+        "atan2(1, #)",
+        "toInteger(#)",
+        "toFloat(#)",
+        "toString(#)",
+        "substring('a', #)",
+        "sum(#)",
+        "avg(#)",
+        "stDev(#)",
+        "stDevP(#)",
+    ] {
+        let name = &call[..call.find('(').unwrap()];
+        let query = format!("UNWIND [{{}}, 1] AS v RETURN {}", call.replace('#', "v"));
+        let query = if matches!(name, "size" | "reverse" | "toBoolean" | "toUpper" | "split") {
+            query.replace("{}", "1.5")
+        } else {
+            query
+        };
+        refuse_all(
+            &database,
+            &[(
+                &query,
+                "InvalidArgumentValue",
+                &format!("`{name}` does not take a"),
+            )],
+        );
+    }
+}
+
+#[test]
+fn a_change_needs_a_node_or_a_relationship() {
+    let database = Database::in_memory().unwrap();
+    database.run("CREATE ()").unwrap();
+    for change in [
+        "SET v.a = 1",
+        "REMOVE v.a",
+        "SET v:B",
+        "REMOVE v:B",
+        "DELETE v",
+        "CREATE (n) SET n = v",
+        "CREATE (n) SET n += v",
+        "CREATE (v)-[:R]->()",
+        "MATCH (v)-->() RETURN v",
+        "MATCH ()-[v]->() RETURN v",
+        "MATCH (n) WHERE v RETURN n",
+    ] {
+        let query = format!("UNWIND [1, null] AS v {change}");
+        refuse_all(&database, &[(&query, "InvalidArgumentType", "an integer")]);
+    }
+    let answer = database
+        .run("MATCH (n) RETURN count(n), count(n.a)")
+        .unwrap();
+    assert_eq!(answer.rows, [[Value::from(1), 0.into()]]);
+}
+
+#[test]
+fn values_are_written_like_in_a_query() {
+    let database = Database::in_memory().unwrap();
+    database
+        .run(
+            "CREATE (a:`x y`:B {`k 1`: 'a\\'\"\\\\\\r\\n', k: 1.0})-[:R {w: 1}]->(b), \
+             (b)-[:`s``t`]->(a)",
+        )
+        .unwrap();
+    let node = "(:B:`x y` {k: 1.0, `k 1`: 'a\\'\"\\\\\\r\\n'})";
+    for (query, text) in [
+        ("MATCH (a:B) RETURN a", node.to_owned()),
+        ("MATCH (:B)-->(b) RETURN b", "()".to_owned()),
+        ("MATCH (:B)-[r]->() RETURN r", "[:R {w: 1}]".to_owned()),
+        ("MATCH (:B)<-[r]-() RETURN r", "[:`s``t`]".to_owned()),
+        ("MATCH p = (:B) RETURN p", node.to_owned()),
+        (
+            "MATCH p = (:B)-->() RETURN p",
+            format!("{node}-[:R {{w: 1}}]->()"),
+        ),
+        (
+            "MATCH p = (:B)<--()<--() RETURN p",
+            format!("{node}<-[:`s``t`]-()<-[:R {{w: 1}}]-{node}"),
+        ),
+        (
+            "RETURN [{}, [], {a: null}, true, 'x', 1.5]",
+            "[{}, [], {a: null}, true, 'x', 1.5]".into(),
+        ),
+        (
+            "RETURN [1.0 / 0, -1.0 / 0, 0.0 / 0]",
+            "[inf, -inf, NaN]".to_owned(),
+        ),
+        (
+            "RETURN [date('2020-01-01'), localtime('12:00'), time('12:00Z'), duration('P1D')]",
+            "[2020-01-01, 12:00, 12:00Z, P1D]".to_owned(),
+        ),
+        (
+            "RETURN [localdatetime('2020-01-01T00:00'), datetime('2020-01-01T00:00+01:00')]",
+            "[2020-01-01T00:00, 2020-01-01T00:00+01:00]".to_owned(),
+        ),
+        (
+            r"RETURN '\r\b\f' = '\u000d\u0008\u000C' AND '\u0041' = 'A' /* ; */",
+            "true".to_owned(),
+        ),
+        (
+            "RETURN [0x1F, 0o17, -0x8000000000000000]",
+            "[31, 15, -9223372036854775808]".to_owned(),
+        ),
+        (
+            "UNWIND [2] AS v RETURN [+v, - -v, +-v, - 1, -(-(1))]",
+            "[2, 2, -2, -1, 1]".to_owned(),
+        ),
+        (
+            "UNWIND ['a'] AS v RETURN [v + 1, 1 + v, v + 1.5]",
+            "['a1', '1a', 'a1.5']".to_owned(),
+        ),
+    ] {
+        assert_eq!(ask(&database, query).to_string(), text, "{query}");
+    }
+}
+
+#[test]
+fn a_known_relationship_leads_to_its_ends() {
+    let database = Database::in_memory().unwrap();
+    database
+        .run(
+            "CREATE (a:A {i: 1})-[:R {w: 1}]->(b:B {i: 2})-[:S {w: 2}]->(a), \
+             (b)-[:R {w: 3}]->(b)",
+        )
+        .unwrap();
+    for (pattern, rows) in [
+        ("(a)-[r]->(b)", &[[1, 1, 2], [2, 2, 1], [3, 2, 2]][..]),
+        ("(a)<-[r]-(b)", &[[1, 2, 1], [2, 1, 2], [3, 2, 2]]),
+        // The loop is one way only.
+        (
+            "(a)-[r]-(b)",
+            &[[1, 1, 2], [1, 2, 1], [2, 1, 2], [2, 2, 1], [3, 2, 2]],
+        ),
+        ("(a)-[r:S]->(b)", &[[2, 2, 1]]),
+        ("(a:A)-[r]-(b)", &[[1, 1, 2], [2, 1, 2]]),
+        ("(a)-[r]->(b)-->(:B)", &[[1, 1, 2], [2, 2, 1]]),
+        // A pattern uses each relationship once.
+        ("(a)-[r]->(b)-[r]->()", &[]),
+        ("(a)-[r]->(b), ()-[r]->()", &[]),
+    ] {
+        let query = format!(
+            "MATCH ()-[r]->() WITH r MATCH {pattern} RETURN r.w, a.i, b.i ORDER BY r.w, a.i"
+        );
+        let found = database.run(&query).unwrap().rows;
+        let rows: Vec<Vec<Value>> = rows.iter().map(|r| r.map(Value::from).to_vec()).collect();
+        assert_eq!(found, rows, "{pattern}");
+    }
+    let of = |query: &str| ask(&database, query);
+    assert_eq!(
+        of("MATCH ()-[r]->() WITH r MATCH (a)-[r]->(a) RETURN r.w"),
+        3.into()
+    );
+    let first = "MATCH ()-[r]->() WITH r MATCH (a)-[r]-(b) WITH a LIMIT 1 RETURN count(a)";
+    assert_eq!(of(first), 1.into());
+    let nothing = "WITH null AS r OPTIONAL MATCH (a)-[r]->(b) RETURN [r, a, b]";
+    assert_eq!(of(nothing), Value::List(vec![Value::Null; 3]));
+    assert_eq!(
+        of("WITH null AS r MATCH (a)-[r]->(b) RETURN count(*)"),
+        0.into()
+    );
+    // Walks of different lengths, which also can have none.
+    assert_eq!(of("MATCH (a)-[*0..1]->(b) RETURN count(*)"), 5.into());
+    assert_eq!(of("MATCH (a)-[*0..0]->(b) RETURN count(*)"), 2.into());
+    assert_eq!(of("MATCH (:A)-[*2..3]-() RETURN count(*)"), 6.into());
+    let first = "MATCH (a)-[*0..1]->(b) WITH b LIMIT 1 RETURN count(*)";
+    assert_eq!(of(first), 1.into());
+}
+
+#[test]
+#[allow(clippy::too_many_lines, reason = "most of it is a table of queries")]
+fn a_part_of_a_date_that_does_not_fit_is_refused() {
+    let database = Database::in_memory().unwrap();
+    let (range, value, kind) = (
+        "NumberOutOfRange",
+        "InvalidArgumentValue",
+        "InvalidArgumentType",
+    );
+    for (result, code, words) in [
+        (
+            "date({year: 1000000000})",
+            range,
+            "`year` has to be from -999999999 to 999999999",
+        ),
+        (
+            "date({year: 2020, month: 13})",
+            range,
+            "`month` has to be from 1 to 12",
+        ),
+        (
+            "date({year: 2021, week: 53})",
+            range,
+            "`week` has to be from 1 to 52",
+        ),
+        (
+            "date({year: 2020, quarter: 2, dayOfQuarter: 92})",
+            range,
+            "from 1 to 91",
+        ),
+        (
+            "date({year: 2021, ordinalDay: 366})",
+            range,
+            "from 1 to 365",
+        ),
+        ("date('2020-02-30')", range, "`day` has to be from 1 to 29"),
+        ("localtime('24:00')", range, "`hour` has to be from 0 to 23"),
+        (
+            "localtime({hour: 1, minute: 2, second: 3, millisecond: 1000})",
+            range,
+            "0 to 999",
+        ),
+        (
+            "localtime({hour: 1, minute: 2, second: 3, nanosecond: 1000000000})",
+            range,
+            "0 to 999999999",
+        ),
+        ("date({month: 2})", value, "a date needs a `year`"),
+        (
+            "date({year: 2020, day: 3})",
+            value,
+            "`day` needs `month` too",
+        ),
+        ("localtime({minute: 1})", value, "`minute` needs `hour` too"),
+        (
+            "localtime({hour: 1, second: 1})",
+            value,
+            "`second` needs `minute` too",
+        ),
+        (
+            "date({year: 2020, foo: 1})",
+            value,
+            "`foo` is no part of a date",
+        ),
+        (
+            "date({year: 2020, month: 1, week: 1})",
+            value,
+            "given by months, weeks, quarters",
+        ),
+        (
+            "date({year: 'a'})",
+            kind,
+            "`year` has to be an integer, not a string",
+        ),
+        (
+            "localtime('12:00:00.1234567891')",
+            value,
+            "is not a local time",
+        ),
+        ("time('12:00+19:00')", value, "is not a time"),
+        (
+            "time({hour: 1, timezone: 'Mars/Base'})",
+            value,
+            "no time zone `Mars/Base`",
+        ),
+        (
+            "datetime({year: 2020, timezone: 1})",
+            kind,
+            "a time zone is a string",
+        ),
+        (
+            "datetime('2017-10-29T02:30+05:00[Europe/Stockholm]')",
+            value,
+            "the time zone does not have the offset",
+        ),
+        (
+            "date.truncate('foo', date('2020-01-01'))",
+            value,
+            "cannot be cut at a `foo`",
+        ),
+        (
+            "date.truncate('hour', date('2020-01-01'))",
+            value,
+            "cannot be cut at a `hour`",
+        ),
+        (
+            "date.truncate('year', date('2020-05-05'), {month: 13})",
+            range,
+            "`month`",
+        ),
+        (
+            "duration({days: 'a'})",
+            kind,
+            "`days` has to be a number, not a string",
+        ),
+        (
+            "duration({foo: 1})",
+            value,
+            "`foo` is no part of a duration",
+        ),
+        ("duration('P1H')", value, "`P1H` is not a duration"),
+        ("duration('PT')", value, "`PT` is not a duration"),
+        ("duration({years: 9223372036854775807})", range, "too large"),
+        (
+            "duration({days: 9223372036854775807}) + duration('P1D')",
+            range,
+            "too large",
+        ),
+        ("duration('P3D') / 0", "DivisionByZero", "division by zero"),
+        (
+            "date('+999999999-12-31') + duration('P1D')",
+            range,
+            "the year has to be from",
+        ),
+        (
+            "date('+999999999-12-31') + duration('P1Y')",
+            range,
+            "the year has to be from",
+        ),
+        (
+            "date('2020-01-01') + 1",
+            kind,
+            "expected a number, found a date",
+        ),
+        ("date('2020-02-29').foo", value, "a date has no `foo`"),
+        ("duration('P1Y').foo", value, "a duration has no `foo`"),
+        ("date(localtime('12:00'))", value, "there is no date"),
+        ("localtime(date('2020-01-01'))", value, "there is no time"),
+        (
+            "datetime({date: 1})",
+            kind,
+            "expected a date or a time, not an integer",
+        ),
+    ] {
+        refuse_all(&database, &[(&format!("RETURN {result}"), code, words)]);
+    }
+}
+
+#[test]
+fn dates_and_times_are_right_at_their_limits() {
+    let database = Database::in_memory().unwrap();
+    for (result, text) in [
+        ("date({year: 2020, week: 53, dayOfWeek: 7})", "2021-01-03"),
+        (
+            "date({year: 2020, quarter: 2, dayOfQuarter: 91})",
+            "2020-06-30",
+        ),
+        ("date({year: 2020, quarter: 2})", "2020-04-01"),
+        ("date({year: 2020, ordinalDay: 366})", "2020-12-31"),
+        (
+            "[x IN ['2020', '202002', '2020034', '2020W07', '2020-Q2-05'] | date(x)]",
+            "[2020-01-01, 2020-02-01, 2020-02-03, 2020-02-10, 2020-04-05]",
+        ),
+        (
+            "[localtime('12'), localtime('1200'), localtime('120001.5')]",
+            "[12:00, 12:00, 12:00:01.500]",
+        ),
+        (
+            "[time('12:00+0530'), time('12:00-05')]",
+            "[12:00+05:30, 12:00-05:00]",
+        ),
+        // The clock jumps from 02:00 to 03:00.
+        (
+            "datetime('2017-03-26T02:30[Europe/Stockholm]')",
+            "2017-03-26T03:30+02:00[Europe/Stockholm]",
+        ),
+        // 02:30 is there twice, and the offset says which one.
+        (
+            "datetime('2017-10-29T02:30[Europe/Stockholm]')",
+            "2017-10-29T02:30+02:00[Europe/Stockholm]",
+        ),
+        (
+            "datetime('2017-10-29T02:30+01:00[Europe/Stockholm]')",
+            "2017-10-29T02:30+01:00[Europe/Stockholm]",
+        ),
+        // Later than any year in the table of the time zone.
+        (
+            "datetime('2500-07-01T00:00[Europe/Stockholm]')",
+            "2500-07-01T00:00+02:00[Europe/Stockholm]",
+        ),
+        (
+            "datetime('2500-01-01T00:00[Europe/Stockholm]')",
+            "2500-01-01T00:00+01:00[Europe/Stockholm]",
+        ),
+        ("datetime.fromepochmillis(-1)", "1969-12-31T23:59:59.999Z"),
+        (
+            "date.truncate('weekYear', date('2020-05-05'))",
+            "2019-12-30",
+        ),
+        (
+            "date.truncate('millennium', date('2020-05-05'))",
+            "2000-01-01",
+        ),
+        ("localtime.truncate('day', localtime('12:34'))", "00:00"),
+        // Half of a month is 15 days, 5 hours, 14 minutes and 33 seconds.
+        ("duration({months: 1, days: 1}) / 2", "P15DT17H14M33S"),
+        ("date('2020-01-31') + duration('P1M')", "2020-02-29"),
+        ("date('2020-03-31') - duration('P1M')", "2020-02-29"),
+        ("localtime('23:00') + duration('PT2H')", "01:00"),
+        ("time('23:00Z') - duration('P1DT25H')", "22:00Z"),
+        (
+            "duration.inMonths(date('2020-03-31'), date('2020-02-29'))",
+            "P-1M",
+        ),
+        (
+            "duration.between(date('2020-01-01'), localtime('12:00'))",
+            "PT12H",
+        ),
+        ("duration.between(null, date('2020-01-01'))", "null"),
+        (
+            "[duration('P1M') < duration('P30D'), duration('P1D') = duration('PT24H')]",
+            "[null, false]",
+        ),
+        (
+            "[date('2021-01-01').weekYear, date('2020-02-29').dayOfQuarter]",
+            "[2020, 60]",
+        ),
+        (
+            "[time('12:00+01:00').offsetMinutes, time('12:00:00.789012345Z').microsecond]",
+            "[60, 789012]",
+        ),
+        (
+            "datetime({datetime: datetime('2020-01-01T12:00+02:00'), timezone: '+05:00'})",
+            "2020-01-01T15:00+05:00",
+        ),
+        ("time('12:00Z') < time('12:00+01:00')", "false"),
+    ] {
+        assert_eq!(
+            ask(&database, &format!("RETURN {result}")).to_string(),
+            text,
+            "{result}"
+        );
+    }
+}
+
+#[test]
+fn a_group_refuses_the_property_of_a_node_that_was_deleted() {
+    let database = Database::in_memory().unwrap();
+    refuse_all(
+        &database,
+        &[(
+            "CREATE (y:Y)-[:R]->(x:X) DELETE x WITH y MATCH (y)-->(z) RETURN z.i, count(*)",
+            "DeletedEntityAccess",
+            "was deleted earlier",
+        )],
+    );
+}
+
+#[test]
+fn lists_nulls_and_conditions_give_the_right_answers() {
+    let database = Database::in_memory().unwrap();
+    database
+        .run("CREATE (:A {i: 1})-[:R]->(:B {i: 1})-[:R]->(:B {i: 2})")
+        .unwrap();
+    let null = "WITH null AS v RETURN";
+    let list = "WITH [1, 2, 3] AS v RETURN";
+    for (query, text) in [
+        (
+            format!("{list} [v[-1], v[-4], v[-2..], v[..-1], v[5..], v[2..1]]"),
+            "[3, null, [2, 3], [1, 2], [], []]",
+        ),
+        (
+            format!("{null} [[1][v], [1][v..], [1][..v], -v, NOT v, v[0], 1 IN v]"),
+            "[null, null, null, null, null, null, null]",
+        ),
+        (
+            format!("{null} [[x IN v | x], any(x IN v WHERE true), v.x, v:A, v + 1]"),
+            "[null, null, null, null, null]",
+        ),
+        (
+            "RETURN 0 < count(*) < 3 AND NOT 1 < count(*) < 3".into(),
+            "true",
+        ),
+        (
+            "MATCH (n:A) RETURN [exists(n.i), exists(n.x)]".into(),
+            "[true, false]",
+        ),
+        (
+            "MATCH (n:A) RETURN [(n)-->(m {i: n.i}) | m.i]".into(),
+            "[1]",
+        ),
+        (
+            "MATCH (n:A) RETURN [(n)-->()-->(m) WHERE m.i > n.i | m.i]".into(),
+            "[2]",
+        ),
+        (
+            "MATCH (n) WHERE (n.i) = 1 AND (n)-->() RETURN count(n)".into(),
+            "2",
+        ),
+        (
+            "MATCH (n) WHERE ((n)-->()) OR false RETURN count(n)".into(),
+            "2",
+        ),
+        ("MATCH (`the n`:A) RETURN `the n`.i".into(), "1"),
+        ("UNWIND 5 AS v RETURN v".into(), "5"),
+        (
+            "RETURN [(1)-(2), (1) - -(2), ((2) + 3) * 2]".into(),
+            "[-1, 3, 10]",
+        ),
+        (
+            "RETURN date.realtime('Europe/Istanbul') >= date.statement('Europe/Istanbul')".into(),
+            "true",
+        ),
+    ] {
+        assert_eq!(ask(&database, &query).to_string(), text, "{query}");
+    }
+    refuse_all(
+        &database,
+        &[
+            (
+                "WITH 1 AS x RETURN x:A",
+                "InvalidArgumentType",
+                "have labels",
+            ),
+            (
+                "MATCH (n:A) DETACH DELETE n CREATE (n)-[:R]->(:X)",
+                "DeletedEntityAccess",
+                "was deleted earlier",
+            ),
+            (
+                "UNWIND [9223372036854775807, 1] AS v RETURN sum(v)",
+                "NumberOutOfRange",
+                "does not fit",
+            ),
+        ],
+    );
+    assert_eq!(ask(&database, "MATCH (n) RETURN count(n)"), 3.into());
+
+    let with = |query: &str, value: Value| {
+        let parameters = Parameters::from([("p".to_owned(), value)]);
+        database.run_with(query, &parameters)
+    };
+    let find = "MATCH (n:B) WHERE n.i IN $p RETURN count(n)";
+    database.run("CREATE INDEX FOR (n:B) ON (n.i)").unwrap();
+    for (value, count) in [
+        (Value::from(vec![Value::from(2), 7.into()]), 1),
+        (Value::Null, 0),
+    ] {
+        assert_eq!(with(find, value).unwrap().rows, [[Value::from(count)]]);
+    }
+    for (query, words) in [(find, "a list"), ("CREATE (n $p)", "a map")] {
+        let error = with(query, 1.into()).unwrap_err().to_string();
+        assert!(error.contains(words), "{query}: {error}");
+    }
+    with("CREATE (n:C $p)", Value::Null).unwrap();
+    assert_eq!(
+        ask(&database, "MATCH (n:C) RETURN keys(n)"),
+        Value::List(vec![])
+    );
+}
+
+#[test]
+fn a_procedure_takes_and_gives_values_of_its_types() {
+    let mut database = Database::in_memory().unwrap();
+    database.run("CREATE (:A {i: 1})-[:R]->(:B)").unwrap();
+    let values = [
+        ("LIST", "[1, 'a']"),
+        ("MAP", "{a: 1}"),
+        ("NODE", "a"),
+        ("RELATIONSHIP", "r"),
+        ("PATH", "p"),
+    ];
+    for (name, _) in values {
+        database
+            .add_procedure(
+                &format!("same.{name}(x :: {name}) :: (y :: {name})"),
+                |arguments| Ok(vec![arguments.to_vec()]),
+            )
+            .unwrap();
+        for (other, value) in values {
+            // From a list with different values, the type is only known when the query runs.
+            let query = format!(
+                "MATCH p = (a:A)-[r]->() UNWIND [{value}, 1] AS v WITH v LIMIT 1 \
+                 CALL same.{name}(v) YIELD y WHERE y = v RETURN count(y)"
+            );
+            if name == other {
+                assert_eq!(ask(&database, &query), 1.into(), "{query}");
+            } else {
+                refuse_all(&database, &[(&query, "InvalidArgumentType", "x")]);
+            }
+        }
+    }
+    let unknown = "CALL same.MAP({}) YIELD z RETURN z";
+    refuse_all(
+        &database,
+        &[(unknown, "UndefinedVariable", "`z` is not defined")],
+    );
+}
+
+#[test]
+fn many_different_queries_are_answered() {
+    // More than the plans and the routes that are kept.
+    let database = small_graph();
+    for _ in 0..2 {
+        for i in 0..1100 {
+            let query = format!("MATCH (n:N {{i: 2}}) RETURN n.i + {i}");
+            assert_eq!(ask(&database, &query), (i + 2).into());
+        }
+    }
+}
+
+#[test]
+fn deviations_and_percentiles_are_right() {
+    let database = Database::in_memory().unwrap();
+    let results = "[stDev(v), stDevP(v), percentileCont(v, 0.25), percentileDisc(v, 0.25)]";
+    for (values, expected) in [
+        // The squares of the differences from 5 add up to 32.
+        (
+            "[2, 4, 4, 4, 5, 5, 7, 9]",
+            "[2.138089935299395, 2.0, 4.0, 4]",
+        ),
+        ("[7]", "[0.0, 0.0, 7.0, 7]"),
+        ("[null]", "[0.0, 0.0, null, null]"),
+    ] {
+        let query = format!("UNWIND {values} AS v RETURN {results}");
+        assert_eq!(ask(&database, &query).to_string(), expected, "{values}");
+    }
+    let refused = "UNWIND ['a'] AS v RETURN stDevP(v)";
+    refuse_all(
+        &database,
+        &[(
+            refused,
+            "InvalidArgumentValue",
+            "`stDevP` does not take a string",
+        )],
+    );
+}
+
+/// Runs the program and gives it this input.
+#[cfg(feature = "cli")]
+fn program(arguments: &[&std::ffi::OsStr], input: &str) -> (bool, String, String) {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dugum"))
+        .args(arguments)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // It may end before it has read everything.
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    let output = child.wait_with_output().unwrap();
+    let [shown, errors] = [output.stdout, output.stderr].map(|b| String::from_utf8(b).unwrap());
+    (output.status.success(), shown, errors)
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn the_program_runs_queries_and_checks_files() {
+    let folder = Folder::new();
+    let path = folder.0.join("graph.db");
+    let file = path.as_os_str();
+    let ok = |shown: &str| (true, shown.to_owned(), String::new());
+    let failed = |words: &str, (good, shown, errors): (bool, String, String)| {
+        assert!(!good && shown.is_empty(), "{shown}");
+        assert!(errors.contains(words), "{errors}");
+    };
+
+    failed("there is no file", program(&[file, "--check".as_ref()], ""));
+    assert!(!path.exists(), "a check never makes a file");
+    let create = "CREATE (:A {t: 'a\tb'}), (:A {t: 'ş'})";
+    assert_eq!(program(&[file, create.as_ref()], ""), ok(""));
+    let query = "MATCH (a:A) RETURN a.t AS t,\n1 +\n1 ORDER BY t";
+    // Rows stay lines and columns stay columns.
+    let table = "t\t1 + 1\n'a\\tb'\t2\n'ş'\t2\n";
+    assert_eq!(program(&[file, query.as_ref()], ""), ok(table));
+    let input = "CREATE (:B {t: ';'}); // ;\nMATCH (b:B)\nRETURN b.t; RETURN 1;\n\nRETURN 2";
+    assert_eq!(program(&[file], input), ok("b.t\n';'\n1\n1\n2\n2\n"));
+    assert_eq!(program(&[file], "RETURN 1;\n\n"), ok("1\n1\n"));
+
+    // An error in the input ends the program, but what ran before it stays.
+    let (good, shown, errors) = program(&[file], "CREATE (:C); RETURN x; CREATE (:C);");
+    assert!(!good && shown.is_empty());
+    assert!(
+        errors.starts_with("error: SyntaxError (UndefinedVariable)"),
+        "{errors}"
+    );
+    let count = "MATCH (c:C) RETURN count(c)";
+    assert_eq!(program(&[file, count.as_ref()], ""), ok("count(c)\n1\n"));
+    assert_eq!(program(&[file, "--check".as_ref()], ""), ok(""));
+
+    let text = folder.0.join("text");
+    fs::write(&text, "not a database").unwrap();
+    failed(
+        "error: ",
+        program(&[text.as_os_str(), "RETURN 1".as_ref()], ""),
+    );
+    assert_eq!(fs::read(&text).unwrap(), b"not a database");
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn the_program_ends_quietly_when_nobody_reads_on() {
+    let folder = Folder::new();
+    let mut child = process::Command::new(env!("CARGO_BIN_EXE_dugum"))
+        .arg(folder.0.join("graph.db"))
+        .arg("UNWIND range(1, 200000) AS i RETURN i")
+        .stdout(process::Stdio::piped())
+        .stderr(process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), "");
 }

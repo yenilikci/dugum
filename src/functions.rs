@@ -236,7 +236,7 @@ static FUNCTIONS: &[Function] = functions! {
     "e" 0..=0, [] => Float: |_, _| Ok(Value::Float(std::f64::consts::E));
     "rand" 0..=0, [] => Float: |_, _| Ok(Value::Float(random()));
     "timestamp" 0..=0, [] => Integer: |engine, _| {
-        Ok(Value::Integer(i64::try_from(engine.now / 1_000_000).unwrap_or(i64::MAX)))
+        Ok(Value::Integer(i64::try_from(engine.now() / 1_000_000).unwrap_or(i64::MAX)))
     };
 
     // Durations
@@ -265,8 +265,8 @@ macro_rules! clocks {
                 takes: &[],
                 returns: Kind::Any,
                 run: |engine, a| match a.first() {
-                    Some(value) => temporal::make(Type::$type, value, engine.now),
-                    None => temporal::current(Type::$type, None, engine.now),
+                    Some(value) => temporal::make(Type::$type, value, engine.now()),
+                    None => temporal::current(Type::$type, None, engine.now()),
                 },
             },
             Function {
@@ -276,13 +276,17 @@ macro_rules! clocks {
                 returns: Kind::Any,
                 run: |engine, a| {
                     let unit = text(concat!($name, ".truncate"), &a[0])?;
-                    temporal::truncate(Type::$type, unit, &a[1], a.get(2), engine.now)
+                    temporal::truncate(Type::$type, unit, &a[1], a.get(2), engine.now())
                 },
             },
             // A query is one statement and one transaction, so these two are the same.
-            clocks!(@now concat!($name, ".statement"), $type, |engine| engine.now),
-            clocks!(@now concat!($name, ".transaction"), $type, |engine| engine.now),
-            clocks!(@now concat!($name, ".realtime"), $type, |_| clock()),
+            clocks!(@now concat!($name, ".statement"), $type, |engine| engine.now()),
+            clocks!(@now concat!($name, ".transaction"), $type, |engine| engine.now()),
+            clocks!(@now concat!($name, ".realtime"), $type, |engine| {
+                // The query must not have started after this.
+                engine.now();
+                clock()
+            }),
         )*]
     };
     (@now $name:expr, $type:ident, |$engine:pat_param| $now:expr) => {

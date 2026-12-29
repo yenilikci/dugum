@@ -119,21 +119,27 @@ pub(crate) fn index_key(value: &Value) -> Option<Vec<u8>> {
     Some(key)
 }
 
-/// The first and the last key of an index to read.
-pub(crate) type KeyRange = (Vec<u8>, Vec<u8>);
+/// The keys of an index to read: the first, the last, and whether that one is included.
+pub(crate) type KeyRange = (Vec<u8>, (Vec<u8>, bool));
 
-/// The keys of all values that are at least `value`, and maybe of some others. `None` if
-/// there are no such values. Lists do not sort like their keys, so do not ask for them.
-pub(crate) fn keys_from(value: &Value) -> Option<KeyRange> {
+/// The keys of all values that are greater than `value`, or at least it if `or_equal` is
+/// true, and maybe of some others. `None` if there are no such values. Lists do not sort
+/// like their keys, so do not ask for them.
+pub(crate) fn keys_from(value: &Value, or_equal: bool) -> Option<KeyRange> {
     let mut first = Vec::new();
     put_key(&mut first, value)?;
     let after_type = first.first()? + 1;
     first.truncate(LONGEST_KEY);
-    Some((first, vec![after_type]))
+    if !or_equal && has_exact_key(value) {
+        // This is the next key after that of the value.
+        first.push(0);
+    }
+    // The empty text has no more than its type as its key.
+    Some((first, (vec![after_type], false)))
 }
 
-/// Like [`keys_from`], for the values that are at most `value`.
-pub(crate) fn keys_up_to(value: &Value) -> Option<KeyRange> {
+/// Like [`keys_from`], for the values that are less than `value`.
+pub(crate) fn keys_up_to(value: &Value, or_equal: bool) -> Option<KeyRange> {
     let mut last = Vec::new();
     put_key(&mut last, value)?;
     let of_type = *last.first()?;
@@ -142,7 +148,18 @@ pub(crate) fn keys_up_to(value: &Value) -> Option<KeyRange> {
         // No hash is greater.
         last.extend([u8::MAX; 8]);
     }
-    Some((vec![of_type], last))
+    Some((vec![of_type], (last, or_equal || !has_exact_key(value))))
+}
+
+/// Whether the keys that are equal to that of this value, less or greater are exactly
+/// those of the values that compare with it in the same way.
+pub(crate) fn has_exact_key(value: &Value) -> bool {
+    match value {
+        Value::Integer(_) => true,
+        // One byte is for the type.
+        Value::String(text) => text.len() < LONGEST_KEY,
+        _ => false,
+    }
 }
 
 fn put_key(key: &mut Vec<u8>, value: &Value) -> Option<()> {
@@ -467,6 +484,8 @@ fn cut_short() -> Error {
 
 #[cfg(test)]
 mod tests {
+    use std::cmp::Ordering;
+
     use super::*;
 
     fn node() -> NodeRecord {
@@ -507,6 +526,38 @@ mod tests {
             assert_eq!(NodeRecord::property(&bytes, name).unwrap(), Some(value));
         }
         assert_eq!(NodeRecord::property(&bytes, 4).unwrap(), None);
+    }
+
+    /// Checks that a range finds `a` if it compares with `b` like that, and only then if
+    /// the key of `b` is exact.
+    fn check_ranges(a: &Value, b: &Value) {
+        if matches!(b, Value::List(_)) {
+            return;
+        }
+        let key = index_key(a).unwrap();
+        let order = a.compare(b);
+        for (name, range, fits) in [
+            (
+                "<",
+                keys_up_to(b, false),
+                order.is_some_and(Ordering::is_lt),
+            ),
+            (
+                "<=",
+                keys_up_to(b, true),
+                order.is_some_and(Ordering::is_le),
+            ),
+            (">", keys_from(b, false), order.is_some_and(Ordering::is_gt)),
+            (">=", keys_from(b, true), order.is_some_and(Ordering::is_ge)),
+        ] {
+            let (first, (last, includes_last)) = range.unwrap();
+            let is_found = first <= key && (key < last || includes_last && key == last);
+            assert!(is_found || !fits, "{a} {name} {b} is not found");
+            assert!(
+                fits || !is_found || !has_exact_key(b),
+                "{a} {name} {b} is found"
+            );
+        }
     }
 
     #[test]
@@ -562,6 +613,11 @@ mod tests {
             .flatten()
             .chain([
                 text(&format!("{long}y")),
+                text("a\0"),
+                text(&"x".repeat(LONGEST_KEY - 2)),
+                text(&"x".repeat(LONGEST_KEY - 1)),
+                text(&"x".repeat(LONGEST_KEY)),
+                text(&"x".repeat(LONGEST_KEY + 1)),
                 text(&format!("{long}z")),
                 Value::Boolean(true),
                 Value::Date("1970-01-02".parse().unwrap()),
@@ -582,14 +638,7 @@ mod tests {
                 } else if !matches!(a, Value::Time(_) | Value::DateTime(_)) {
                     assert!(!same_key, "{a} <> {b}");
                 }
-                let sorted = !matches!(a, Value::List(_));
-                if sorted && a.compare(b).is_some_and(std::cmp::Ordering::is_le) {
-                    let [low, high] = [a, b].map(|v| index_key(v).unwrap());
-                    let (first, last) = keys_up_to(b).unwrap();
-                    assert!(first <= low && low <= last, "{a} <= {b}");
-                    let (first, last) = keys_from(a).unwrap();
-                    assert!(first <= high && high <= last, "{b} >= {a}");
-                }
+                check_ranges(a, b);
             }
         }
         let nan = Value::Float(f64::NAN);

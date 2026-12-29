@@ -1,16 +1,16 @@
 //! Runs the steps of a plan inside one transaction.
 
-use std::cell::RefCell;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::aggregate::Accumulator;
 use crate::codec::{Properties, RelationshipRecord};
+use crate::dense::QuickMap;
 use crate::error::{Error, ErrorKind, Result, failed};
 use crate::eval::{deleted, wrong_type};
-use crate::matcher::Route;
-use crate::plan::{Aggregate, Change, Expr, Pattern, Plan, Step};
+use crate::matcher::{Found, is_count, is_known};
+use crate::plan::{Aggregate, AggregateKind, Change, Expr, Pattern, Plan, Step};
 use crate::procedure::Procedure;
 use crate::store::{Direction, Graph};
 use crate::value::{Key, Value};
@@ -20,10 +20,11 @@ pub(crate) type Row = Vec<Value>;
 pub(crate) struct Engine<'t> {
     pub(crate) graph: Graph<'t>,
     pub(crate) parameters: &'t BTreeMap<String, Value>,
-    /// When the query started, in nanoseconds since 1970.
-    pub(crate) now: i128,
+    /// When the query first asked for the time, in nanoseconds since 1970.
+    now: OnceCell<i128>,
     /// Routes that were already found, by the address of their pattern.
-    pub(crate) routes: RefCell<HashMap<usize, Option<Rc<Route>>>>,
+    /// The number of the plan that it runs.
+    pub(crate) plan: u64,
     deleted_nodes: HashSet<u64>,
     /// The types of deleted relationships, which a query can still ask for.
     deleted_kinds: HashMap<u64, String>,
@@ -44,10 +45,24 @@ enum Stage<'p> {
     Rows(Vec<Row>),
 }
 
+/// How many integers [`Groups::recent`] has room for.
+const RECENT: usize = 256;
+
+/// The place of an integer in [`Groups::recent`].
+fn remainder(key: i64) -> usize {
+    usize::from(key.to_le_bytes()[0])
+}
+
 struct Groups<'p> {
     keys: &'p [Expr],
     aggregates: &'p [Aggregate],
     places: BTreeMap<Key, usize>,
+    /// The places of single integers and texts once more, as they are common and quick to
+    /// find.
+    integers: QuickMap<i64, usize>,
+    texts: QuickMap<String, usize>,
+    /// The same for the last integer with each remainder.
+    recent: Vec<Option<(i64, usize)>>,
     /// In the order in which they first appeared.
     found: Vec<(Vec<Value>, Vec<Accumulator>)>,
 }
@@ -61,15 +76,25 @@ enum Stop<'p> {
 }
 
 impl<'t> Engine<'t> {
-    pub(crate) fn new(graph: Graph<'t>, parameters: &'t BTreeMap<String, Value>) -> Self {
+    /// For the plan with this number.
+    pub(crate) fn new(
+        graph: Graph<'t>,
+        parameters: &'t BTreeMap<String, Value>,
+        plan: u64,
+    ) -> Self {
         Self {
             graph,
             parameters,
-            now: clock(),
-            routes: RefCell::default(),
+            now: OnceCell::new(),
+            plan,
             deleted_nodes: HashSet::new(),
             deleted_kinds: HashMap::new(),
         }
+    }
+
+    /// The time of the query, which stays the same while it runs.
+    pub(crate) fn now(&self) -> i128 {
+        *self.now.get_or_init(clock)
     }
 
     /// Runs the whole plan and stores its changes in the transaction.
@@ -110,7 +135,7 @@ impl<'t> Engine<'t> {
             };
             self.change(step, &mut rows)?;
             // The change can have added labels and types that a route takes for missing.
-            self.routes.borrow_mut().clear();
+            self.graph.forget_routes();
             steps = rest;
         }
     }
@@ -194,11 +219,24 @@ impl<'t> Engine<'t> {
             Stage::Match(pattern, optional) => {
                 let mut empty = *optional;
                 let spare = optional.then(|| row.clone());
-                let go_on = self.matches(pattern, row, &mut |row| {
+                let group = match &*rest {
+                    [Stage::Group(groups)] => Some((groups.keys, groups.aggregates)),
+                    _ => None,
+                };
+                let go_on = self.matches_for(pattern, row, group, &mut |row, found| {
                     empty = false;
                     match &mut *rest {
                         // These two only read the row, so they need no copy of it.
-                        [Stage::Group(groups)] => groups.add(self, row).map(|()| true),
+                        [Stage::Group(groups)] => {
+                            match found {
+                                Found::Row => groups.add(self, row, 1),
+                                Found::Times(times) => groups.add(self, row, times),
+                                Found::Nodes(slot, nodes) => {
+                                    groups.add_nodes(self, row, slot, nodes)
+                                }
+                            }?;
+                            Ok(true)
+                        }
                         [Stage::Project(exprs, false), rest @ ..] => {
                             self.push(rest, self.eval_all(exprs, row)?)
                         }
@@ -289,7 +327,7 @@ impl<'t> Engine<'t> {
                 }
                 Ok(true)
             }
-            Stage::Group(groups) => groups.add(self, &mut row).map(|()| true),
+            Stage::Group(groups) => groups.add(self, &mut row, 1).map(|()| true),
             Stage::Rows(rows) => {
                 rows.push(row);
                 Ok(true)
@@ -421,7 +459,7 @@ impl<'t> Engine<'t> {
                         let mut row = row;
                         row.resize(pattern.width, Value::Null);
                         self.create(pattern, &mut row)?;
-                        self.routes.borrow_mut().clear();
+                        self.graph.forget_routes();
                         merged.push(row);
                         on_create
                     } else {
@@ -697,22 +735,45 @@ impl<'p> Groups<'p> {
             keys,
             aggregates,
             places: BTreeMap::new(),
+            integers: QuickMap::default(),
+            texts: QuickMap::default(),
+            recent: Vec::new(),
             found: Vec::new(),
         }
     }
 
-    fn add(&mut self, engine: &Engine<'_>, row: &mut Row) -> Result<()> {
-        let keys = self.keys.iter().map(|key| engine.eval(key, row));
-        let key = Key(keys.collect::<Result<_>>()?);
-        let place = if let Some(place) = self.places.get(&key) {
-            *place
+    /// Adds a row that stands for this many, which is more than one only for counts.
+    fn add(&mut self, engine: &Engine<'_>, row: &mut Row, times: u64) -> Result<()> {
+        let place = self.place_of_row(engine, row)?;
+        self.add_to(place, engine, row, times)
+    }
+
+    fn place_of_row(&mut self, engine: &Engine<'_>, row: &mut Row) -> Result<usize> {
+        Ok(if let [key] = self.keys {
+            self.place_of(&engine.eval(key, row)?)
         } else {
-            let accumulators = self.aggregates.iter().map(Accumulator::new).collect();
-            self.found.push((key.0.clone(), accumulators));
-            self.places.insert(key, self.found.len() - 1);
-            self.found.len() - 1
-        };
+            self.place(Key(engine.eval_all(self.keys, row)?))
+        })
+    }
+
+    fn add_to(
+        &mut self,
+        place: usize,
+        engine: &Engine<'_>,
+        row: &mut Row,
+        times: u64,
+    ) -> Result<()> {
         for (aggregate, accumulator) in self.aggregates.iter().zip(&mut self.found[place].1) {
+            if aggregate.kind == AggregateKind::Count && !aggregate.distinct {
+                // Only whether it is null counts, so a variable needs no copy.
+                let counts = match &aggregate.argument {
+                    Some(Expr::Slot(slot)) => !row[*slot].is_null(),
+                    Some(argument) => !engine.eval(argument, row)?.is_null(),
+                    None => true,
+                };
+                accumulator.count(counts, times);
+                continue;
+            }
             let value = match &aggregate.argument {
                 Some(argument) => engine.eval(argument, row)?,
                 None => Value::Boolean(true),
@@ -725,6 +786,141 @@ impl<'p> Groups<'p> {
             accumulator.add(value, extra.as_ref())?;
         }
         Ok(())
+    }
+
+    /// Adds a row for each of these nodes, which all belong into the same slot.
+    fn add_nodes(
+        &mut self,
+        engine: &Engine<'_>,
+        row: &mut Row,
+        slot: usize,
+        nodes: &[u64],
+    ) -> Result<()> {
+        let property = |value: &'p Expr| match value {
+            Expr::Property(of, name) if matches!(**of, Expr::Slot(of) if of == slot) => Some(name),
+            _ => None,
+        };
+        let counts_nodes = |aggregate: &Aggregate| {
+            let value = aggregate.argument.as_ref();
+            is_count(aggregate)
+                && value.is_none_or(|value| matches!(value, Expr::Slot(of) if *of == slot))
+        };
+        let aggregates = self.aggregates;
+        let key = match self.keys {
+            [key] => property(key),
+            _ => None,
+        };
+        if let Some(key) = key
+            && aggregates.iter().all(counts_nodes)
+        {
+            return engine.graph.each_property(nodes, key, |value| {
+                let place = self.place_of(value);
+                for accumulator in &mut self.found[place].1 {
+                    accumulator.count(true, 1);
+                }
+                Ok(())
+            });
+        }
+        // First all groups, one for each node or one for all.
+        let mut places = Vec::new();
+        if let Some(key) = key {
+            places.reserve(nodes.len());
+            engine.graph.each_property(nodes, key, |value| {
+                places.push(self.place_of(value));
+                Ok(())
+            })?;
+        } else if self.keys.iter().all(|key| is_known(key, &[slot])) {
+            places.push(self.place_of_row(engine, row)?);
+        } else {
+            for id in nodes {
+                row[slot] = Value::node(*id);
+                places.push(self.place_of_row(engine, row)?);
+            }
+        }
+        let place = |at: usize| {
+            if places.len() == 1 {
+                places[0]
+            } else {
+                places[at]
+            }
+        };
+        let is_column = |aggregate: &'p Aggregate| {
+            let value = aggregate.argument.as_ref();
+            counts_nodes(aggregate)
+                || (aggregate.extra.is_none() && value.and_then(property).is_some())
+        };
+        if !aggregates.iter().all(is_column) {
+            for (at, id) in nodes.iter().enumerate() {
+                row[slot] = Value::node(*id);
+                self.add_to(place(at), engine, row, 1)?;
+            }
+            return Ok(());
+        }
+        for (column, aggregate) in aggregates.iter().enumerate() {
+            let mut at = 0;
+            let Some(name) = aggregate.argument.as_ref().and_then(property) else {
+                for at in 0..nodes.len() {
+                    self.found[place(at)].1[column].count(true, 1);
+                }
+                continue;
+            };
+            engine.graph.each_property(nodes, name, |value| {
+                let accumulator = &mut self.found[place(at)].1[column];
+                at += 1;
+                accumulator.add(value.clone(), None)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Where the group with this only key is in `found`. Adds the group if it is new.
+    #[inline]
+    fn place_of(&mut self, key: &Value) -> usize {
+        if let Value::Integer(key) = key
+            && let Some(Some((found, place))) = self.recent.get(remainder(*key))
+            && found == key
+        {
+            return *place;
+        }
+        self.find_place_of(key)
+    }
+
+    fn find_place_of(&mut self, key: &Value) -> usize {
+        match key {
+            Value::Integer(key) => {
+                let place = if let Some(place) = self.integers.get(key) {
+                    *place
+                } else {
+                    let place = self.place(Key(vec![Value::Integer(*key)]));
+                    self.integers.insert(*key, place);
+                    place
+                };
+                if self.recent.is_empty() {
+                    self.recent.resize(RECENT, None);
+                }
+                self.recent[remainder(*key)] = Some((*key, place));
+                place
+            }
+            Value::String(text) => {
+                if let Some(place) = self.texts.get(text) {
+                    return *place;
+                }
+                let place = self.place(Key(vec![key.clone()]));
+                self.texts.insert(text.clone(), place);
+                place
+            }
+            key => self.place(Key(vec![key.clone()])),
+        }
+    }
+
+    fn place(&mut self, key: Key) -> usize {
+        if let Some(place) = self.places.get(&key) {
+            return *place;
+        }
+        let accumulators = self.aggregates.iter().map(Accumulator::new).collect();
+        self.found.push((key.0.clone(), accumulators));
+        self.places.insert(key, self.found.len() - 1);
+        self.found.len() - 1
     }
 
     fn finish(mut self) -> Result<Vec<Row>> {

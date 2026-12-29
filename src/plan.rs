@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ast::{self, Clause, Operator, Quantifier};
 use crate::error::{Error, ErrorKind, Result, locate, rejected};
@@ -24,7 +25,15 @@ pub(crate) struct Plan {
     pub(crate) distinct: bool,
     pub(crate) writes: bool,
     pub(crate) parameters: Vec<String>,
+    /// How deep the stack can get when it runs: the levels of the deepest expression, and
+    /// one more for each step, each relationship and each part of a pattern.
+    pub(crate) depth: usize,
+    /// Different for each plan.
+    pub(crate) number: u64,
 }
+
+/// The number of the next plan.
+static NUMBERS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
 pub(crate) enum Step {
@@ -314,6 +323,13 @@ struct Planner<'a> {
     parameters: Vec<String>,
     writes: bool,
     in_subquery: bool,
+    /// The level of the expression that is being planned.
+    level: usize,
+    deepest: usize,
+    steps: usize,
+    relationships: usize,
+    /// The parts of all patterns.
+    parts: usize,
 }
 
 pub(crate) fn plan(query: &ast::Query, text: &str, procedures: &Procedures) -> Result<Plan> {
@@ -326,6 +342,11 @@ pub(crate) fn plan(query: &ast::Query, text: &str, procedures: &Procedures) -> R
         parameters: Vec::new(),
         writes: false,
         in_subquery: false,
+        level: 0,
+        deepest: 0,
+        steps: 0,
+        relationships: 0,
+        parts: 0,
     };
     let (columns, parts) = if let [clauses] = &query.parts[..]
         && let [Clause::Call(call)] = &clauses[..]
@@ -342,6 +363,8 @@ pub(crate) fn plan(query: &ast::Query, text: &str, procedures: &Procedures) -> R
         distinct: !query.union_all && query.parts.len() > 1,
         writes: planner.writes,
         parameters: planner.parameters,
+        depth: planner.deepest + planner.steps + planner.relationships + planner.parts,
+        number: NUMBERS.fetch_add(1, Ordering::Relaxed),
     })
 }
 
@@ -387,6 +410,7 @@ impl Planner<'_> {
             }
             self.clause(clause, &mut steps, &mut columns)?;
         }
+        self.steps += steps.len();
         Ok((columns, steps))
     }
 
@@ -627,6 +651,7 @@ impl Planner<'_> {
                     last = Some(at);
                 }
             }
+            self.parts += 1;
             pattern.paths.push(PathPattern {
                 slot,
                 first: last_first(&pattern, &relationships, last),
@@ -721,6 +746,7 @@ impl Planner<'_> {
         old: usize,
         pattern: &mut Pattern,
     ) -> Result<usize> {
+        self.relationships += 1;
         let ast::Relationship {
             name,
             types,
@@ -1192,6 +1218,10 @@ impl Planner<'_> {
 
     /// An expression that decides about rows. Only here a pattern is allowed.
     fn condition(&mut self, expr: &ast::Expr) -> Result<Expr> {
+        self.one_deeper(|planner| planner.condition_at_level(expr))
+    }
+
+    fn condition_at_level(&mut self, expr: &ast::Expr) -> Result<Expr> {
         Ok(match expr {
             ast::Expr::Pattern(path) => {
                 let outer = self.scope.len();
@@ -1242,11 +1272,24 @@ impl Planner<'_> {
         result
     }
 
+    fn expr(&mut self, expr: &ast::Expr) -> Result<(Expr, Kind)> {
+        self.one_deeper(|planner| planner.expr_at_level(expr))
+    }
+
+    /// Plans what takes one more level of the stack when it runs.
+    fn one_deeper<T>(&mut self, plan: impl FnOnce(&mut Self) -> T) -> T {
+        self.level += 1;
+        self.deepest = self.deepest.max(self.level);
+        let planned = plan(self);
+        self.level -= 1;
+        planned
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "one short arm for each kind of expression"
     )]
-    fn expr(&mut self, expr: &ast::Expr) -> Result<(Expr, Kind)> {
+    fn expr_at_level(&mut self, expr: &ast::Expr) -> Result<(Expr, Kind)> {
         Ok(match expr {
             ast::Expr::Literal(value) => (Expr::Constant(value.clone()), Kind::of(value)),
             ast::Expr::Parameter(name) => {

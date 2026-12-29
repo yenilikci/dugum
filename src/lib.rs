@@ -27,9 +27,11 @@
 mod aggregate;
 mod ast;
 mod codec;
+mod count;
 #[cfg(test)]
 mod crash;
 mod database;
+mod dense;
 mod engine;
 mod error;
 mod eval;

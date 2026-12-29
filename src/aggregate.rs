@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use crate::dense::QuickSet;
 use crate::error::{ErrorKind, Result, failed};
 use crate::eval::overflow;
 use crate::functions::number;
@@ -10,7 +11,7 @@ use crate::value::{Key, Value};
 pub(crate) struct Accumulator {
     kind: AggregateKind,
     /// The values so far, if only different ones count.
-    seen: Option<BTreeSet<Key>>,
+    seen: Option<Seen>,
     count: i64,
     /// The sum, the least or the greatest value.
     value: Value,
@@ -22,12 +23,36 @@ pub(crate) struct Accumulator {
     percentile: f64,
 }
 
+/// Different values. As long as they are all integers, a hash finds them.
+#[derive(Default)]
+struct Seen {
+    integers: QuickSet<i64>,
+    /// All values, once one of them was something else.
+    values: BTreeSet<Key>,
+}
+
+impl Seen {
+    /// Returns false if an equal value was there before.
+    fn insert(&mut self, value: &Value) -> bool {
+        if let Value::Integer(integer) = value
+            && self.values.is_empty()
+        {
+            return self.integers.insert(*integer);
+        }
+        // A float can be equal to an integer.
+        let integers = self.integers.drain();
+        self.values
+            .extend(integers.map(|integer| Key(vec![Value::Integer(integer)])));
+        self.values.insert(Key(vec![value.clone()]))
+    }
+}
+
 impl Accumulator {
     pub(crate) fn new(aggregate: &Aggregate) -> Self {
         let kind = aggregate.kind;
         Self {
             kind,
-            seen: aggregate.distinct.then(BTreeSet::new),
+            seen: aggregate.distinct.then(Seen::default),
             count: 0,
             value: if kind == AggregateKind::Sum {
                 Value::Integer(0)
@@ -38,6 +63,13 @@ impl Accumulator {
             mean: 0.0,
             squares: 0.0,
             percentile: 0.0,
+        }
+    }
+
+    /// Counts this many rows, if they have a value.
+    pub(crate) fn count(&mut self, has_value: bool, times: u64) {
+        if has_value {
+            self.count += i64::try_from(times).unwrap_or(i64::MAX);
         }
     }
 
@@ -53,7 +85,7 @@ impl Accumulator {
             return Ok(());
         }
         if let Some(seen) = &mut self.seen
-            && !seen.insert(Key(vec![value.clone()]))
+            && !seen.insert(&value)
         {
             return Ok(());
         }
@@ -71,7 +103,12 @@ impl Accumulator {
             AggregateKind::Average
             | AggregateKind::Deviation
             | AggregateKind::PopulationDeviation => {
-                let value = number("avg", &value)?;
+                let name = match self.kind {
+                    AggregateKind::Deviation => "stDev",
+                    AggregateKind::PopulationDeviation => "stDevP",
+                    _ => "avg",
+                };
+                let value = number(name, &value)?;
                 let difference = value - self.mean;
                 self.mean += difference / self.length();
                 self.squares += difference * (value - self.mean);

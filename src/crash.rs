@@ -11,11 +11,11 @@ use std::cell::RefCell;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use redb::{BackendError, Builder, ReadableDatabase, StorageBackend};
+use redb::{BackendError, Builder, StorageBackend};
 
 use crate::codec::{NodeRecord, RelationshipRecord};
 use crate::error::{Result, storage};
-use crate::store::{Direction, Graph, Index, prepare};
+use crate::store::{Direction, Graph, Index, Snapshot, prepare};
 use crate::value::Value;
 
 const SECTOR: usize = 512;
@@ -184,9 +184,8 @@ type Contents = (
 );
 
 fn contents(database: &redb::Database) -> Contents {
-    let transaction = database.begin_read().unwrap();
     let kept = RefCell::default();
-    let graph = Graph::read(&transaction, &kept).unwrap();
+    let graph = Graph::read(Arc::new(Snapshot::new(database).unwrap()), &kept);
     assert_eq!(graph.contradictions().unwrap(), [""; 0]);
     let ids: Vec<u64> = graph.scan(None).unwrap().map(Result::unwrap).collect();
     let mut nodes = Vec::new();
