@@ -4,7 +4,7 @@
 
 **Ties that hold.**
 
-An embedded graph database: a property graph in one file, asked with openCypher queries. There is no server. Use it as a Rust library or from the command line.
+An embedded graph database: a property graph in one file, asked with openCypher queries. It needs no server. Use it as a Rust library or from the command line.
 
 - **One file.** Every query is a transaction. Its changes are on the disk when the call returns, and after an error none of them are. Several queries can share one transaction.
 - **openCypher.** dugum passes all 3897 scenarios of the [openCypher TCK](https://github.com/opencypher/openCypher/tree/main/tck), counted with every example. The test suite runs them each time.
@@ -37,6 +37,22 @@ dugum people.db --compact          # makes the file smaller
 
 The columns have tabs between them. A file with queries stops at the first error; the queries before it stay done.
 
+## In the browser
+
+```sh
+dugum serve people.db
+# people.db is at http://127.0.0.1:7171
+```
+
+The page has an editor with suggestions from your data, and shows each result as a graph, a table or both. Select something in one and it is marked in the other. A double click on a node shows its neighbors. Results can be saved as CSV, JSON or PNG. It works with the keyboard alone, on a phone-sized screen, and in light and dark. The settings hold the theme, the sizes of texts and graphs, and whether queries are kept.
+
+- Only this computer can reach it, and other web pages cannot. There is no login: whoever uses this computer can read and change the data while it runs.
+- A query stops after 30 seconds, or after `--timeout`, and when it keeps more than 2,000,000 rows. There is no button to stop it earlier.
+- The table shows the first 5,000 rows and the graph the first 1,500 nodes, or fewer if the settings say so. The page says so when there are more.
+- `--port` chooses another port. For a database with the name `serve`, write `./serve`.
+
+The page is part of the program. The library does not contain it.
+
 ## Library
 
 ```rust
@@ -64,7 +80,7 @@ transaction.commit()?;
 
 This is also the fast way to make many small changes, as only the commit waits for the disk.
 
-Pass values from outside as parameters, never as part of the text. `Database::add_procedure` lets queries `CALL` your own Rust code.
+Pass values from outside as parameters, never as part of the text. `Database::run_within` stops a query that takes too long or keeps too many rows. `Database::add_procedure` lets queries `CALL` your own Rust code.
 
 ## Indexes
 
@@ -91,7 +107,8 @@ A constraint is an index that also refuses a second node with the same value. It
 - `reduce` and regular expressions (`=~`) are missing; the TCK does not cover them.
 - Very long queries are refused: at most 1000 clauses that read, and expressions nested 100 deep, or 250 deep in all clauses together. Clauses that only add or change data have no limit.
 - The power cuts are simulated. A disk that says it has saved data when it has not can still lose it.
-- There is no network protocol yet.
+- There is no network protocol yet: `dugum serve` is only for its own page.
+- The time limit of a query cannot stop your own procedures or the commit at its end.
 
 ## Development
 

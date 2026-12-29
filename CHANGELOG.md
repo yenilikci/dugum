@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- `dugum serve` opens a page in the browser to write queries and to see the results as a graph and a table.
 - `Database::run_within` and `Limits` stop a query that takes too long or keeps too many rows.
 
 ## [0.1.0] - 2026-12-29

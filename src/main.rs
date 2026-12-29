@@ -1,8 +1,11 @@
 //! Runs openCypher queries on a dugum database file
 
+mod serve;
+
 use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::Parser;
 use dugum::{Answer, Database};
@@ -11,10 +14,18 @@ use dugum::{Answer, Database};
 ///
 /// The rows are shown with tabs between the columns.
 #[derive(Parser)]
-#[command(version)]
+#[command(
+    version,
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true,
+    disable_help_subcommand = true
+)]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// The database. A new one is made if there is none.
-    file: PathBuf,
+    #[arg(required = true)]
+    file: Option<PathBuf>,
     /// The query. Without one, queries are read from the input, with a `;` after each.
     query: Option<String>,
     /// Look for damage instead of running a query.
@@ -23,6 +34,24 @@ struct Cli {
     /// Make the file as small as it gets instead of running a query.
     #[arg(long, conflicts_with_all = ["query", "check"])]
     compact: bool,
+}
+
+#[derive(clap::Subcommand)]
+enum Command {
+    /// Open a page in the browser to write queries and see the graph
+    ///
+    /// Only this computer can reach it, but everybody who uses this computer can, and can
+    /// change the data. It runs until you stop it with Ctrl-C.
+    Serve {
+        /// The database. A new one is made if there is none.
+        file: PathBuf,
+        /// The port, or 0 for any that is free.
+        #[arg(long, default_value_t = 7171)]
+        port: u16,
+        /// After how many seconds a query is stopped.
+        #[arg(long, value_name = "SECONDS", default_value_t = 30)]
+        timeout: u64,
+    },
 }
 
 /// Errors this program reports to the user.
@@ -38,6 +67,8 @@ enum Error {
     Read(io::Error),
     #[error("could not show the result: {0}")]
     Show(io::Error),
+    #[error("could not use port {0}: {1}; choose another with --port")]
+    Port(u16, io::Error),
 }
 
 fn main() -> ExitCode {
@@ -53,21 +84,44 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), Error> {
+    let file = match (cli.command, cli.file) {
+        (
+            Some(Command::Serve {
+                file,
+                port,
+                timeout,
+            }),
+            _,
+        ) => {
+            return serve(&file, port, Duration::from_secs(timeout));
+        }
+        (None, file) => file.unwrap_or_default(),
+    };
     // Both are for a file that is there, so they never make one.
-    if (cli.check || cli.compact) && !cli.file.exists() {
-        return Err(Error::NoFile(cli.file));
+    if (cli.check || cli.compact) && !file.exists() {
+        return Err(Error::NoFile(file));
     }
     if cli.check {
-        return check(&cli.file);
+        return check(&file);
     }
     if cli.compact {
-        return Ok(Database::open(&cli.file)?.compact()?);
+        return Ok(Database::open(&file)?.compact()?);
     }
-    let database = Database::open(&cli.file)?;
+    let database = Database::open(&file)?;
     match cli.query {
         Some(query) => show(&database.run(&query)?),
         None => run_input(&database),
     }
+}
+
+fn serve(file: &Path, port: u16, time: Duration) -> Result<(), Error> {
+    let (listener, address) = serve::listen(port).map_err(|error| Error::Port(port, error))?;
+    let database = Database::open(file)?;
+    println!("{} is at http://{address}", file.display());
+    println!("Press Ctrl-C to stop.");
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    serve::serve(&database, &listener, address.port(), &name, time);
+    Ok(())
 }
 
 fn check(file: &Path) -> Result<(), Error> {

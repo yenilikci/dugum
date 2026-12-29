@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{file} in dugum</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <button id="toggle-side" class="quiet" type="button" title="Sidebar" aria-label="Sidebar" aria-expanded="true" aria-controls="side">
+    <svg viewBox="0 0 18 18" aria-hidden="true"><rect x="1.75" y="2.75" width="14.5" height="12.5" rx="3"/><path d="M6.75 3v12"/></svg>
+  </button>
+  <h1>dugum</h1>
+  <span class="slash" aria-hidden="true"></span>
+  <span id="file" class="file" title="{file}">{file}</span>
+  <p id="totals" class="totals" aria-label="In the database"></p>
+  <button id="theme" class="quiet" type="button">
+    <svg class="sun" viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="3"/><path d="M9 1.75v1.5M9 14.75v1.5M1.75 9h1.5M14.75 9h1.5M3.9 3.9l1 1M13.1 13.1l1 1M14.1 3.9l-1 1M4.9 13.1l-1 1"/></svg>
+    <svg class="moon" viewBox="0 0 18 18" aria-hidden="true"><path d="M15.25 10.6A6.5 6.5 0 0 1 7.4 2.75a6.5 6.5 0 1 0 7.85 7.85Z"/></svg>
+  </button>
+  <button id="open-settings" class="quiet" type="button" title="Settings" aria-label="Settings" aria-haspopup="dialog">
+    <svg viewBox="0 0 18 18" aria-hidden="true"><path d="M2 5.25h7.25M13.25 5.25H16M2 12.75h2.75M8.75 12.75H16"/><circle cx="11.25" cy="5.25" r="2"/><circle cx="6.75" cy="12.75" r="2"/></svg>
+  </button>
+</header>
+<div class="work">
+  <aside id="side" class="side">
+    <div class="tabs" role="tablist" aria-label="Sidebar">
+      <button role="tab" type="button" id="tab-data" aria-controls="data" aria-selected="true">Data</button>
+      <button role="tab" type="button" id="tab-history" aria-controls="history" aria-selected="false" tabindex="-1">History</button>
+    </div>
+    <div id="data" role="tabpanel" aria-labelledby="tab-data"></div>
+    <div id="history" role="tabpanel" aria-labelledby="tab-history" hidden>
+      <input id="history-find" type="search" placeholder="Find a query" aria-label="Find a query">
+      <div id="history-list"></div>
+      <p id="removed" class="removed" role="status" hidden>Removed <button type="button" id="undo">Undo</button></p>
+    </div>
+  </aside>
+  <div class="grip size-side" data-size="size-side" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Width of the sidebar" aria-controls="side" title="Drag to change the width, double-click to reset"></div>
+  <button id="shade" class="shade" type="button" tabindex="-1" aria-label="Close the sidebar"></button>
+  <main>
+    <section class="ask" aria-label="Query">
+      <div class="editor">
+        <pre id="paint" aria-hidden="true"></pre>
+        <textarea id="query" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="openCypher query" aria-autocomplete="list" aria-controls="hints" aria-describedby="error"></textarea>
+        <ul id="hints" role="listbox" aria-label="Suggestions" hidden></ul>
+      </div>
+      <div id="parameters-row" class="parameters" hidden>
+        <label for="parameters">Parameters</label>
+        <input id="parameters" type="text" spellcheck="false" autocomplete="off" placeholder="{name: 'Ada', since: date('2020-01-01')}">
+      </div>
+      <div class="run-row">
+        <button id="run" class="run" type="button">Run <kbd id="run-key"></kbd></button>
+        <p id="status" role="status"></p>
+      </div>
+      <div id="error" class="error" role="alert" hidden></div>
+    </section>
+    <section id="result" class="result" aria-label="Result" hidden>
+      <div class="bar">
+        <div class="views-pick" role="group" aria-label="View">
+          <button type="button" data-view="graph">Graph</button>
+          <button type="button" data-view="both">Both</button>
+          <button type="button" data-view="table">Table</button>
+        </div>
+        <input id="find" type="search" placeholder="Find in result" aria-label="Find in result">
+        <div class="tools" id="graph-tools">
+          <label class="pick"><span>Layout</span> <select id="layout"><option value="free">Free</option><option value="layers">Layers</option><option value="ring">Ring</option></select></label>
+          <label class="check" title="Also shows relationships between these nodes that the query did not return, as dotted lines"><input id="connect" type="checkbox" checked> Connect nodes</label>
+        </div>
+        <div class="export">
+          <button type="button" id="export" class="field" aria-haspopup="menu" aria-expanded="false" aria-controls="export-menu">Export</button>
+          <div id="export-menu" class="menu" role="menu" aria-label="Export" hidden>
+            <button type="button" role="menuitem" data-export="copy">Copy table</button>
+            <button type="button" role="menuitem" data-export="csv">Table as CSV</button>
+            <button type="button" role="menuitem" data-export="json">Table as JSON</button>
+            <button type="button" role="menuitem" data-export="png">Graph as PNG</button>
+          </div>
+        </div>
+      </div>
+      <div class="views" id="views">
+        <div class="graph" id="graph">
+          <div id="legend" class="legend"></div>
+          <div class="stage" id="stage">
+          <canvas id="canvas" tabindex="0" role="application" aria-label="Graph of the result. Arrow keys select a node, Return expands it. The table shows the same data."></canvas>
+          <p id="say" class="only-heard" aria-live="polite"></p>
+          <p id="graph-note" class="note" hidden></p>
+          <div class="zoom">
+            <button type="button" id="zoom-in" aria-label="Zoom in">+</button>
+            <button type="button" id="zoom-out" aria-label="Zoom out">&minus;</button>
+            <button type="button" id="fit">Fit</button>
+          </div>
+          <div id="menu" class="menu" role="menu" hidden></div>
+          </div>
+        </div>
+        <div class="grip size-graph" data-size="size-graph" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Width of the graph" aria-controls="graph" title="Drag to change the width, double-click to reset"></div>
+        <div class="table" id="table" tabindex="0" aria-label="Table of the result"></div>
+        <div class="grip size-details" data-size="size-details" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Width of the details" aria-controls="details" title="Drag to change the width, double-click to reset"></div>
+        <aside id="details" class="details" aria-label="Details" hidden></aside>
+      </div>
+    </section>
+    <section id="welcome" class="welcome"></section>
+  </main>
+</div>
+<dialog id="settings" class="settings" aria-labelledby="settings-title">
+  <div class="settings-body">
+    <h2 id="settings-title">Settings</h2>
+    <button id="close-settings" class="close" type="button" aria-label="Close settings">×</button>
+    <h3>Appearance</h3>
+    <div class="set">
+      <label for="set-theme">Theme</label>
+      <select id="set-theme" data-setting="theme" aria-describedby="hint-theme"><option value="system" selected>System</option><option value="light">Light</option><option value="dark">Dark</option></select>
+      <p id="hint-theme">The button at the top switches it too.</p>
+    </div>
+    <div class="set">
+      <label for="set-text">Query text size</label>
+      <select id="set-text" data-setting="text" aria-describedby="hint-text"><option value="13">Small</option><option value="14" selected>Normal</option><option value="16">Large</option><option value="18">Very large</option></select>
+      <p id="hint-text">In the editor.</p>
+    </div>
+    <div class="set">
+      <label for="set-motion">Movement</label>
+      <select id="set-motion" data-setting="motion" aria-describedby="hint-motion"><option value="on" selected>On</option><option value="off">Off</option></select>
+      <p id="hint-motion">When off, changes happen at once. The system can turn it off too.</p>
+    </div>
+    <h3>Graph</h3>
+    <div class="set">
+      <label for="set-nodes">Nodes in the graph</label>
+      <select id="set-nodes" data-setting="nodes" aria-describedby="hint-nodes"><option value="100">100</option><option value="300">300</option><option value="750">750</option><option value="1500" selected>1,500</option></select>
+      <p id="hint-nodes">Up to 300, each node shows its name. More take longer to draw.</p>
+    </div>
+    <div class="set">
+      <label for="set-near">Relationships per double click</label>
+      <select id="set-near" data-setting="near" aria-describedby="hint-near"><option value="25">25</option><option value="100" selected>100</option><option value="300">300</option></select>
+      <p id="hint-near">How many a node brings at most.</p>
+    </div>
+    <h3>Queries</h3>
+    <div class="set">
+      <label for="set-rows">Rows from the sidebar</label>
+      <select id="set-rows" data-setting="rows" aria-describedby="hint-rows"><option value="25">25</option><option value="100" selected>100</option><option value="500">500</option><option value="1000">1,000</option></select>
+      <p id="hint-rows">The LIMIT when you click a label or a relationship.</p>
+    </div>
+    <div class="set">
+      <label for="set-history">History</label>
+      <select id="set-history" data-setting="history" aria-describedby="hint-history"><option value="on" selected>On</option><option value="off">Off</option></select>
+      <p id="hint-history">When off, new queries are not kept. Older ones stay.</p>
+    </div>
+    <div class="settings-end">
+      <button id="clear-history" type="button">Clear history</button>
+      <button id="reset-settings" type="button">Reset settings</button>
+    </div>
+    <p class="settings-note">Settings are kept in this browser and count for every database at this address.</p>
+  </div>
+</dialog>
+</body>
+</html>
