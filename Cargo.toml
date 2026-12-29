@@ -13,8 +13,6 @@ keywords = ["graph", "database", "embedded", "cypher", "storage"]
 categories = ["database-implementations", "command-line-utilities"]
 # Only these files go into the published crate. The TCK files are too big for it.
 include = ["src/**", "LICENSE-*", "README.md", "CHANGELOG.md"]
-# Remove this line to publish to crates.io.
-publish = false
 
 [features]
 default = ["cli"]

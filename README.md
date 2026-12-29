@@ -13,13 +13,13 @@ An embedded graph database: a property graph in one file, asked with openCypher 
 ## Install
 
 ```sh
-cargo install --locked --git https://github.com/yenilikci/dugum
+cargo install --locked dugum
 ```
 
 As a library, without the command-line program:
 
 ```sh
-cargo add dugum --git https://github.com/yenilikci/dugum --no-default-features
+cargo add dugum --no-default-features
 ```
 
 ## Command line
