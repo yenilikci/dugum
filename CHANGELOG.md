@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Fixed
 
 - In the graph of `dugum serve`, a double click did not show the neighbors of a node when opening its details moved the graph.
+- Long queries were refused with `Not supported` when dugum was built for WebAssembly, which has no threads.
 
 ## [0.3.0] - 2026-12-30
 

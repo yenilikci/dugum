@@ -343,7 +343,8 @@ impl Database {
                 None => self.run_tokens(transaction, query, tokens, parameters, bounds),
             })
         };
-        if is_flat {
+        // WebAssembly has no threads. A stack that is too small ends the program there.
+        if is_flat || cfg!(target_family = "wasm") {
             return run();
         }
         // Whoever calls this can have any stack, so long queries bring their own.
