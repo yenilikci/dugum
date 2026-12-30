@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- In the graph of `dugum serve`, a double click did not show the neighbors of a node when opening its details moved the graph.
+
 ## [0.3.0] - 2026-12-30
 
 ### Added

@@ -1377,6 +1377,7 @@ function spot(event) {
 
 const fingers = new Map();
 let start = null;
+let last = { time: -Infinity };
 
 canvas.addEventListener("pointerdown", (event) => {
   hideMenu();
@@ -1385,7 +1386,12 @@ canvas.addEventListener("pointerdown", (event) => {
   graph.land();
   const [x, y] = spot(event);
   fingers.set(event.pointerId, [x, y]);
-  const key = graph.at(x, y);
+  // The first click can open or close the details, and then the graph moves. The second click of a
+  // double click still means what was under the first one.
+  const near = event.pointerType === "mouse" ? 5 : 25;
+  const isSecond = event.timeStamp - last.time < 500 && Math.hypot(event.clientX - last.x, event.clientY - last.y) < near;
+  const key = isSecond ? last.key : graph.at(x, y);
+  last = { time: event.timeStamp, x: event.clientX, y: event.clientY, key };
   start = { x, y, key, hasMoved: false, view: { ...graph.view } };
   graph.held = graph.nodes.get(key) ?? null;
 });
@@ -1438,9 +1444,9 @@ for (const name of ["pointerup", "pointercancel"]) {
   });
 }
 
-canvas.addEventListener("dblclick", (event) => {
-  const key = graph.at(...spot(event));
-  if (graph.nodes.has(key)) graph.expand(key);
+canvas.addEventListener("dblclick", () => {
+  last.time = -Infinity;
+  if (graph.nodes.has(last.key)) graph.expand(last.key);
 });
 canvas.addEventListener("wheel", (event) => {
   event.preventDefault();
