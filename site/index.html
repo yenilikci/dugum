@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dugum, the embedded graph database for Rust</title>
+<meta name="description" content="A graph database that lives inside your program: one file, openCypher queries, no server. Try it in this page.">
+<link rel="canonical" href="https://yenilikci.github.io/dugum/">
+<meta property="og:title" content="dugum: ties that hold">
+<meta property="og:description" content="A graph database that lives inside your program. One file, openCypher queries, no server.">
+<meta property="og:image" content="https://yenilikci.github.io/dugum/card.jpg">
+<meta property="og:url" content="https://yenilikci.github.io/dugum/">
+<meta property="og:type" content="website">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#0a4a45">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none' stroke-width='5'%3E%3Crect width='32' height='32' rx='7' fill='%230a4a45' stroke='none'/%3E%3Cpath d='M3 11h13a5 5 0 0 1 0 10H3' stroke='%23f7c531'/%3E%3Cpath d='M29 11h-9m-5 0a5 5 0 0 0 0 10h14' stroke='%23f59bb0'/%3E%3C/svg%3E">
+<link rel="preload" href="mona-sans-latin-standard-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="page.css">
+<script type="module" src="page.js"></script>
+</head>
+<body>
+<a class="skip" href="#try">Skip to the live database</a>
+
+<header class="hero">
+  <nav aria-label="Main">
+    <a class="name" href="#top" id="top">dugum</a>
+    <ul>
+      <li><a href="#try">Try it</a></li>
+      <li><a href="https://docs.rs/dugum">Docs</a></li>
+      <li><a href="https://github.com/yenilikci/dugum">GitHub</a></li>
+    </ul>
+  </nav>
+  <h1>Ties that hold.</h1>
+  <div class="rope">
+    <canvas id="rope" class="cord" role="img" aria-label="A yellow and a pink rope, tied to each other in a reef knot."></canvas>
+    <button id="pull" type="button" aria-pressed="false">Pull it tight</button>
+  </div>
+  <div class="intro">
+    <p class="lead">dugum is a graph database that lives inside your program. One file, openCypher queries, and no server to run.</p>
+    <div>
+      <div class="command"><code>cargo add dugum</code><button type="button" data-copy="cargo add dugum">Copy</button></div>
+      <p class="aside"><i lang="tr">Düğüm</i> is Turkish for a knot, and for a node in a graph.</p>
+    </div>
+  </div>
+</header>
+
+<main>
+<section id="try" class="try">
+  <div class="start">
+    <h2>Ask it something</h2>
+    <p>This is dugum itself, compiled to WebAssembly and running in this tab. Its file is in the memory of the page, so change what you like. A reload brings the first graph back.</p>
+    <ul id="questions" aria-label="Questions to start with"></ul>
+  </div>
+  <figure>
+    <svg id="graph" role="group" aria-label="The graph in the file. Choose a node with the arrow keys, and press Enter to ask for its ties."></svg>
+    <figcaption><span class="knot">Knot</span><span class="job">Job</span><span class="hint">Click a node to see its ties</span></figcaption>
+  </figure>
+  <form id="form">
+    <label for="query">openCypher query</label>
+    <div class="editor"><pre id="paint" aria-hidden="true"></pre><textarea id="query" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea></div>
+    <div class="run"><button id="run" type="submit">Run</button><p id="status" role="status"></p></div>
+  </form>
+  <div id="answer" class="answer" tabindex="0" role="region" aria-label="Result"></div>
+</section>
+
+<section class="why">
+  <div class="words">
+    <h2>The path is the question</h2>
+    <p>People are in groups, and groups are in other groups. They may open folders, and folders hold folders. Tables need a loop for each of these chains. In dugum you draw the way to the file, and a star means “as far as it goes”.</p>
+  </div>
+  <div class="both">
+    <div>
+      <p class="ask">Which files can <span id="people" role="group" aria-label="Person"></span> open?</p>
+      <svg id="way" role="img"></svg>
+      <pre tabindex="0" id="lines"><code><span><b>MATCH</b> (<u>:Person</u> {name: <q class="who">'Ada'</q>})</span>
+<span>  -[<u>:MEMBER_OF</u>*]-&gt;(<u>:Group</u>)</span>
+<span>  -[<u>:CAN_OPEN</u>]-&gt;(<u>:Folder</u>)</span>
+<span>  -[<u>:HOLDS</u>*]-&gt;(file<u>:File</u>)</span>
+<span><b>RETURN DISTINCT</b> file.name</span></code></pre>
+    </div>
+    <div>
+      <details id="sql" open>
+      <summary><h3>The same question in SQL</h3></summary>
+      <pre tabindex="0"><code><b>WITH RECURSIVE</b>
+  my_groups(id) <b>AS</b> (
+    <b>SELECT</b> group_id <b>FROM</b> person_group
+    <b>JOIN</b> person <b>ON</b> person.id = person_id
+    <b>WHERE</b> person.name = <q class="who">'Ada'</q>
+    <b>UNION</b>
+    <b>SELECT</b> parent_id <b>FROM</b> group_group
+    <b>JOIN</b> my_groups <b>ON</b> child_id = my_groups.id
+  ),
+  my_folders(id) <b>AS</b> (
+    <b>SELECT</b> folder_id <b>FROM</b> group_folder
+    <b>JOIN</b> my_groups <b>ON</b> group_id = my_groups.id
+    <b>UNION</b>
+    <b>SELECT</b> child_id <b>FROM</b> folder_folder
+    <b>JOIN</b> my_folders <b>ON</b> parent_id = my_folders.id
+  )
+<b>SELECT DISTINCT</b> file.name <b>FROM</b> file
+<b>JOIN</b> my_folders <b>ON</b> folder_id = my_folders.id;</code></pre>
+      </details>
+      <h3>Other questions of this shape</h3>
+      <dl>
+        <div><dt>What breaks if this changes?</dt><dd>Packages, services or parts, and everything that depends on them.</dd></div>
+        <div><dt>What belongs together?</dt><dd>Friends of friends, things bought by the same people, notes that point at each other.</dd></div>
+      </dl>
+    </div>
+  </div>
+</section>
+
+<section class="power">
+  <div class="words">
+    <h2>Cut the power wherever you like</h2>
+    <p>A test in the repository does. It makes six transactions on a simulated disk, cuts the power at each of the 110 disk operations, also in the middle of a write, and opens what is left. After 990 cuts, no confirmed transaction was missing.</p>
+  </div>
+  <div class="strip">
+    <div id="ticks" aria-hidden="true"></div>
+    <input id="cut" type="range" min="0" max="109" value="58" aria-label="Disk operation at which the power goes">
+  </div>
+  <p id="cut-says" class="says"></p>
+</section>
+
+<section class="kit">
+  <div class="words">
+    <h2>3,897 stitches, none dropped</h2>
+    <p>The openCypher project publishes a <a href="https://github.com/opencypher/openCypher/tree/main/tck">test kit</a> for the language. Each stitch here is one of its scenarios, counted with every example. dugum passes all of them, and its test suite runs them each time.</p>
+  </div>
+  <canvas id="cloth" role="img" aria-label="A knitted cloth with 3,897 stitches in nine stripes, one for each part of the language."></canvas>
+  <ol id="stripes"></ol>
+</section>
+
+<section class="size">
+  <div class="words">
+    <h2>50 million relationships in one file</h2>
+    <p>Five million people who know each other, on a Mac with an M4 and 24 GB of memory. The file is 8.5 GB. These are the times we measured, and the clocks run at real speed.</p>
+    <button id="race" type="button">Run them again</button>
+  </div>
+  <table id="times">
+    <thead><tr><th scope="col">Question</th><th scope="col">Time</th><td aria-hidden="true"><div class="scale"></div></td></tr></thead>
+    <tbody>
+      <tr data-ms="0.03"><th scope="row">How many relationships are there?</th><td>0.03 ms</td></tr>
+      <tr data-ms="0.4"><th scope="row">Who has this id?</th><td>0.4 ms</td></tr>
+      <tr data-ms="7"><th scope="row">Who can one person reach in three steps?</th><td>7 ms</td></tr>
+      <tr data-ms="760"><th scope="row">How many people are there of each age?</th><td>0.8 s</td></tr>
+      <tr data-ms="13400"><th scope="row">How many paths of two steps are there? <small>There are 499,999,996.</small></th><td>13 s</td></tr>
+    </tbody>
+  </table>
+  <p class="note">The second and the third time are from a build before version 0.3. So is the loading of these 50 million relationships, which took 66 minutes.</p>
+</section>
+
+<section class="see">
+  <div class="words">
+    <h2>See what you have</h2>
+    <p>The program brings its own page: an editor with suggestions from your data, and every result as a graph and a table. Only your own computer can reach it.</p>
+    <div class="command"><code>dugum serve people.db</code><button type="button" data-copy="dugum serve people.db">Copy</button></div>
+  </div>
+  <div class="film">
+  <picture>
+    <source srcset="serve-small-dark.webp" media="(max-width: 36rem) and (prefers-color-scheme: dark)" width="430" height="760">
+    <source srcset="serve-small-light.webp" media="(max-width: 36rem)" width="430" height="760">
+    <source srcset="serve-dark.webp" media="(prefers-color-scheme: dark)">
+    <img src="serve-light.webp" width="1600" height="1000" loading="lazy" alt="The page of dugum serve: the labels in the file on the left, a query above, and its result as a graph.">
+  </picture>
+  <button id="play" type="button" hidden>Pause</button>
+  </div>
+</section>
+
+<section class="use">
+  <div>
+    <h2>In your program</h2>
+    <p>Every query is a transaction, and several can share one. When the call returns, its changes are on the disk.</p>
+<pre tabindex="0"><code><b>use</b> dugum::{Database, Parameters, Value};
+
+<b>let</b> database = Database::open(<q>"people.db"</q>)?;
+<b>let</b> ada = Parameters::from([
+    (<q>"name"</q>.to_owned(), Value::from(<q>"Ada"</q>)),
+]);
+
+<b>let</b> friends = database.run_with(
+    <q>"MATCH (:Person {name: $name})-[:KNOWS]-&gt;(f)
+     RETURN f.name"</q>,
+    &amp;ada,
+)?;
+<b>for</b> row <b>in</b> &amp;friends.rows {
+    println!(<q>"{}"</q>, row[0]);
+}</code></pre>
+  </div>
+  <div>
+    <h2>In your terminal</h2>
+    <p>The same file, with the same queries. Import CSV, make a copy, or look for damage.</p>
+<pre tabindex="0"><code><i># ask</i>
+dugum people.db <q>"MATCH (p:Person) RETURN p.name"</q>
+
+<i># one query for each line of a CSV file</i>
+dugum import people.db people.csv \
+  <q>'CREATE (:Person {name: row.name})'</q>
+
+<i># why is it slow?</i>
+dugum people.db <q>"PROFILE MATCH (p:Person {id: 7}) RETURN p"</q>
+
+<i># keep it safe</i>
+dugum backup people.db copy.db
+dugum people.db --check</code></pre>
+  </div>
+</section>
+
+<section class="not">
+  <h2>When to choose something else</h2>
+  <dl>
+    <div><dt>Your questions are about rows, not about ties</dt><dd>Take SQLite. It is hard to beat for lists, sums and reports.</dd></div>
+    <div><dt>Several programs write at the same time</dt><dd>One process can have the file open to write. Any number of them can read it when none writes.</dd></div>
+    <div><dt>You need a server that others connect to</dt><dd>Take a server such as Neo4j, which speaks nearly the same language. dugum has no network protocol.</dd></div>
+    <div><dt>You search by meaning or in long texts</dt><dd>There is no vector index and no full-text index.</dd></div>
+    <div><dt>You need something with years behind it</dt><dd>This is version 0.3. It is tested hard, and it is young.</dd></div>
+  </dl>
+</section>
+</main>
+
+<footer>
+  <h2>Start with two nodes</h2>
+  <svg id="two" role="img" aria-label="What the second command makes: a node Ada, tied to a node Charles by KNOWS."></svg>
+  <div class="command"><code>cargo install --locked dugum</code><button type="button" data-copy="cargo install --locked dugum">Copy</button></div>
+  <div class="command"><code>dugum people.db "CREATE (:Person {name: 'Ada'})-[:KNOWS]-&gt;(:Person {name: 'Charles'})"</code><button type="button" data-copy="dugum people.db &quot;CREATE (:Person {name: 'Ada'})-[:KNOWS]->(:Person {name: 'Charles'})&quot;">Copy</button></div>
+  <ul>
+    <li><a href="https://github.com/yenilikci/dugum">Source code</a></li>
+    <li><a href="https://docs.rs/dugum">Documentation</a></li>
+    <li><a href="https://crates.io/crates/dugum">crates.io</a></li>
+    <li><a href="https://github.com/yenilikci/dugum/blob/main/CHANGELOG.md">What changed</a></li>
+  </ul>
+  <p>Free to use under MIT or Apache 2.0.</p>
+</footer>
+</body>
+</html>

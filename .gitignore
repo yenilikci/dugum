@@ -31,3 +31,6 @@ credentials*.json
 
 # Personal settings
 .claude/settings.local.json
+
+# Made by site/build.sh
+/site/dugum.wasm

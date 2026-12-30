@@ -6,6 +6,8 @@
 
 An embedded graph database: a property graph in one file, asked with openCypher queries. It needs no server. Use it as a Rust library or from the command line.
 
+[Try it in your browser](https://yenilikci.github.io/dugum/): the page runs dugum itself.
+
 - **One file.** Every query is a transaction. Its changes are on the disk when the call returns, and after an error none of them are. Several queries can share one transaction.
 - **openCypher.** dugum passes all 3897 scenarios of the [openCypher TCK](https://github.com/opencypher/openCypher/tree/main/tck), counted with every example. The test suite runs them each time.
 - **Tested against power cuts.** A test cuts the power of a simulated disk at every disk operation, also in the middle of a write, and checks that no confirmed transaction is lost.
