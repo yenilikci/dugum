@@ -18,10 +18,15 @@ impl Server {
     fn start(name: &str) -> Self {
         let file = env::temp_dir().join(format!("{name}-{}.db", process::id()));
         let _ = fs::remove_file(&file);
+        Self::open(file, &["--timeout", "1"])
+    }
+
+    fn open(file: PathBuf, more: &[&str]) -> Self {
         let mut program = Command::new(env!("CARGO_BIN_EXE_dugum"))
             .arg("serve")
             .arg(&file)
-            .args(["--port", "0", "--timeout", "1"])
+            .args(["--port", "0"])
+            .args(more)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -93,6 +98,55 @@ fn the_page_and_its_queries_are_answered() {
     let answer =
         server.query("UNWIND range(1, 1000000) AS a UNWIND range(1, 1000000) AS b RETURN count(b)");
     assert!(answer.contains("TimeLimit"), "{answer}");
+}
+
+/// Unlike the time limit, this ends a query long before it could finish.
+#[test]
+fn a_query_stops_when_the_page_does_not_wait() {
+    let file = env::temp_dir().join(format!("dugum-serve-stop-{}.db", process::id()));
+    let _ = fs::remove_file(&file);
+    let server = Server::open(file, &["--timeout", "600"]);
+    let mut stream = TcpStream::connect(&server.address).unwrap();
+    let query = "UNWIND range(1, 1000000) AS i UNWIND range(1, 1000000) AS j WITH count(j) AS n CREATE (:A)";
+    write!(
+        stream,
+        "POST /query HTTP/1.1\r\nHost: {}\r\nX-Dugum: 1\r\nContent-Length: {}\r\n\r\n{query}",
+        server.address,
+        query.len()
+    )
+    .unwrap();
+    // It has no answer yet, so it still runs.
+    let wait = std::time::Duration::from_millis(500);
+    stream.set_read_timeout(Some(wait)).unwrap();
+    assert!(stream.read(&mut [0]).is_err());
+    drop(stream);
+    // This one has to wait until the first has ended, and would do so for 10 minutes.
+    let answer = server.query("CREATE (:B) WITH 1 AS one MATCH (n) RETURN count(n) AS n");
+    assert!(answer.contains(r#""1""#), "{answer}");
+}
+
+/// A server is always stopped by force, which leaves the file for the next one to tidy up.
+#[test]
+fn a_file_can_be_read_only_after_a_server_was_killed() {
+    let mut first = Server::start("dugum-serve-read");
+    first.query("CREATE (:A)");
+    assert!(
+        !first
+            .send("GET /", &first.address, "", "")
+            .contains("Read only")
+    );
+    first.program.kill().unwrap();
+    first.program.wait().unwrap();
+
+    let servers = [(); 2].map(|()| Server::open(first.file.clone(), &["--read-only"]));
+    for server in &servers {
+        let page = server.send("GET /", &server.address, "", "");
+        assert!(page.contains("Read only"));
+        let answer = server.query("CREATE (:A)");
+        assert!(answer.contains("open to read only"), "{answer}");
+        let answer = server.query("MATCH (a:A) RETURN count(a) AS n");
+        assert!(answer.contains(r#""1""#), "{answer}");
+    }
 }
 
 #[test]

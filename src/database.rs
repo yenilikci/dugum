@@ -5,20 +5,21 @@ use std::fs;
 use std::io::ErrorKind as Io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use redb::{CompactionMode, WriteTransaction};
+use redb::{CompactionMode, ReadableDatabase, WriteTransaction};
 
 use crate::ast::{IndexChange, Statement};
 use crate::engine::{Engine, Row, clock};
 use crate::error::{Error, ErrorKind, QueryError, Result, failed, storage};
 use crate::lexer::{Spot, tokens};
-use crate::limits::{Limits, Watch};
+use crate::limits::{Bounds, Limits, Watch};
 use crate::parser::parse;
 use crate::plan::{Mode, Plan, Procedures, plan};
 use crate::procedure::Procedure;
-use crate::store::{Graph, Index, Kept, Shelf, Snapshot, copy, prepare};
+use crate::store::{Graph, Index, Kept, Shelf, Snapshot, copy, prepare, recognize};
 use crate::value::Value;
 
 /// Queries with at most this many tokens cannot be nested deep enough to need much of
@@ -57,10 +58,40 @@ pub struct Answer {
 pub struct Database {
     /// Before the storage, so that it lets go of the file first.
     shelf: Shelf,
-    inner: redb::Database,
+    inner: Inner,
     procedures: Procedures,
     /// The plans of queries that ran before, by their text.
     plans: Mutex<HashMap<String, Arc<Plan>>>,
+}
+
+enum Inner {
+    Writable(redb::Database),
+    ReadOnly(redb::ReadOnlyDatabase),
+}
+
+impl fmt::Debug for Inner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Writable(_) => "Writable",
+            Self::ReadOnly(_) => "ReadOnly",
+        })
+    }
+}
+
+impl Inner {
+    fn reader(&self) -> &dyn ReadableDatabase {
+        match self {
+            Self::Writable(inner) => inner,
+            Self::ReadOnly(inner) => inner,
+        }
+    }
+
+    fn writer(&mut self) -> Result<&mut redb::Database> {
+        match self {
+            Self::Writable(inner) => Ok(inner),
+            Self::ReadOnly(_) => Err(Error::ReadOnly),
+        }
+    }
 }
 
 impl Database {
@@ -77,22 +108,65 @@ impl Database {
             make_file(path, prepare)?;
         }
         let inner = no_panic(|| {
-            let inner = redb::Database::open(path).map_err(|error| match error {
-                redb::DatabaseError::Storage(redb::StorageError::Io(e))
-                    if e.kind() == Io::InvalidData =>
-                {
-                    Error::NotDugum
-                }
-                other => storage(other),
-            })?;
+            let inner = redb::Database::open(path).map_err(not_opened)?;
             prepare(&inner)?;
             Ok(inner)
         })?;
         Ok(Self::new(inner))
     }
 
+    /// Opens a database file that is there, to read only. Queries that would change something
+    /// fail with [`Error::ReadOnly`], and so do [`Self::begin`], [`Self::check`] and
+    /// [`Self::compact`].
+    ///
+    /// Any number of processes can have a file open like this at the same time, but none of
+    /// them while another one has it open with [`Self::open`].
+    ///
+    /// If the last program that wrote to the file was killed, the storage has to tidy up
+    /// first, once. That writes to the file, but does not change the graph.
+    ///
+    /// ```
+    /// use dugum::{Database, Error};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let folder = std::env::temp_dir().join(format!("dugum-read-{}", std::process::id()));
+    /// # std::fs::create_dir(&folder)?;
+    /// # let path = folder.join("graph.db");
+    /// Database::open(&path)?.run("CREATE (:Person {name: 'Ada'})")?;
+    /// let database = Database::open_read_only(&path)?;
+    /// assert_eq!(database.run("MATCH (p) RETURN p.name")?.rows, [["Ada".into()]]);
+    /// assert!(matches!(database.run("CREATE (:Person)"), Err(Error::ReadOnly)));
+    /// # drop(database);
+    /// # std::fs::remove_dir_all(folder)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is no file, if it cannot be read, if another process has it open to
+    /// write, or if it is not a dugum database.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let inner = no_panic(|| {
+            let mut inner = redb::ReadOnlyDatabase::open(path);
+            if let Err(redb::DatabaseError::RepairAborted) = inner {
+                drop(Self::open(path)?);
+                inner = redb::ReadOnlyDatabase::open(path);
+            }
+            let inner = inner.map_err(not_opened)?;
+            recognize(&inner)?;
+            Ok(inner)
+        })?;
+        Ok(Self::with(Inner::ReadOnly(inner)))
+    }
+
     /// `inner` has to be prepared.
     pub(crate) fn new(inner: redb::Database) -> Self {
+        Self::with(Inner::Writable(inner))
+    }
+
+    fn with(inner: Inner) -> Self {
         Self {
             inner,
             procedures: Procedures::new(),
@@ -132,7 +206,7 @@ impl Database {
     /// Fails if the query is wrong, if the data does not allow it, or if the file
     /// cannot be read or written.
     pub fn run_with(&self, query: &str, parameters: &Parameters) -> Result<Answer> {
-        self.run_in(None, query, parameters, Limits::default())
+        self.run_in(None, query, parameters, Bounds::default())
     }
 
     /// Like [`Self::run_with`], but stops the query if it needs more than `limits` allow.
@@ -162,7 +236,46 @@ impl Database {
         query: &str,
         parameters: &Parameters,
     ) -> Result<Answer> {
-        self.run_in(None, query, parameters, limits)
+        let bounds = Bounds { limits, stop: None };
+        self.run_in(None, query, parameters, bounds)
+    }
+
+    /// Like [`Self::run_within`], but also stops the query soon after another thread has set
+    /// `stop` to true. For a query that somebody waits for and can give up on.
+    ///
+    /// ```
+    /// use std::sync::atomic::{AtomicBool, Ordering};
+    /// use std::thread;
+    ///
+    /// use dugum::{Database, Error, ErrorKind, Limits, Parameters};
+    ///
+    /// # fn main() -> Result<(), dugum::Error> {
+    /// let database = Database::in_memory()?;
+    /// let stop = AtomicBool::new(false);
+    /// let answer = thread::scope(|scope| {
+    ///     scope.spawn(|| stop.store(true, Ordering::Relaxed));
+    ///     let query = "UNWIND range(1, 1000000) AS i UNWIND range(1, 1000000) AS j RETURN count(j)";
+    ///     database.run_until(&stop, Limits::default(), query, &Parameters::new())
+    /// });
+    /// assert!(matches!(answer, Err(Error::Query(error)) if error.kind == ErrorKind::Stopped));
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails for the same reasons as [`Self::run_within`], and with [`ErrorKind::Stopped`] if
+    /// the query was stopped. None of its changes are kept then. A query that was about to
+    /// end can still succeed.
+    pub fn run_until(
+        &self,
+        stop: &AtomicBool,
+        limits: Limits,
+        query: &str,
+        parameters: &Parameters,
+    ) -> Result<Answer> {
+        let stop = Some(stop);
+        self.run_in(None, query, parameters, Bounds { limits, stop })
     }
 
     /// Starts a transaction, in which any number of queries succeed or fail together.
@@ -188,7 +301,7 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// Fails if the file cannot be read or written.
+    /// Fails if the file cannot be read or written, or if it is open to read only.
     pub fn begin(&self) -> Result<Transaction<'_>> {
         let mut transaction = no_panic(|| self.begin_write())?;
         transaction.began = Some(clock());
@@ -196,7 +309,10 @@ impl Database {
     }
 
     fn begin_write(&self) -> Result<Transaction<'_>> {
-        let inner = self.inner.begin_write().map_err(storage)?;
+        let Inner::Writable(inner) = &self.inner else {
+            return Err(Error::ReadOnly);
+        };
+        let inner = inner.begin_write().map_err(storage)?;
         Ok(Transaction {
             database: self,
             open: Some((inner, self.shelf.begin_write())),
@@ -210,7 +326,7 @@ impl Database {
         transaction: Option<&mut Transaction<'_>>,
         query: &str,
         parameters: &Parameters,
-        limits: Limits,
+        bounds: Bounds<'_>,
     ) -> Result<Answer> {
         let plan = self.plans().get(query).cloned();
         let tokens = if plan.is_some() {
@@ -223,8 +339,8 @@ impl Database {
             .map_or(tokens.len() <= SHORT_QUERY, |plan| plan.depth <= FLAT_PLAN);
         let run = || {
             no_panic(|| match plan {
-                Some(plan) => self.run_plan(transaction, &plan, parameters, limits),
-                None => self.run_tokens(transaction, query, tokens, parameters, limits),
+                Some(plan) => self.run_plan(transaction, &plan, parameters, bounds),
+                None => self.run_tokens(transaction, query, tokens, parameters, bounds),
             })
         };
         if is_flat {
@@ -250,7 +366,7 @@ impl Database {
         query: &str,
         tokens: Vec<Spot>,
         parameters: &Parameters,
-        limits: Limits,
+        bounds: Bounds<'_>,
     ) -> Result<Answer> {
         let (parsed, mode) = match parse(query, tokens)? {
             Statement::Query(parsed) => (parsed, Mode::Run),
@@ -272,13 +388,13 @@ impl Database {
                     return transaction
                         .keep_open(|inner, kept| show_indexes(&Graph::write(inner, kept)?));
                 }
-                let snapshot = Arc::new(Snapshot::new(&self.inner)?);
+                let snapshot = Arc::new(Snapshot::new(self.inner.reader())?);
                 return show_indexes(&Graph::read(snapshot, &RefCell::default()));
             }
         };
         let plan = plan(&parsed, mode, query, &self.procedures)?;
         if query.len() > LONGEST_KEPT_QUERY {
-            return self.run_plan(transaction, &plan, parameters, limits);
+            return self.run_plan(transaction, &plan, parameters, bounds);
         }
         let plan = Arc::new(plan);
         let mut plans = self.plans();
@@ -287,7 +403,7 @@ impl Database {
         }
         plans.insert(query.to_owned(), plan.clone());
         drop(plans);
-        self.run_plan(transaction, &plan, parameters, limits)
+        self.run_plan(transaction, &plan, parameters, bounds)
     }
 
     fn run_plan(
@@ -295,7 +411,7 @@ impl Database {
         transaction: Option<&mut Transaction<'_>>,
         plan: &Plan,
         parameters: &Parameters,
-        limits: Limits,
+        bounds: Bounds<'_>,
     ) -> Result<Answer> {
         if let Some(name) = plan
             .parameters
@@ -311,17 +427,17 @@ impl Database {
             }));
         }
         let rows = if let Some(transaction) = transaction {
-            transaction.run_plan(plan, parameters, limits)?
+            transaction.run_plan(plan, parameters, bounds)?
         } else if plan.writes {
             let mut transaction = self.begin_write()?;
-            let rows = transaction.run_plan(plan, parameters, limits)?;
+            let rows = transaction.run_plan(plan, parameters, bounds)?;
             transaction.commit()?;
             rows
         } else {
-            let (snapshot, kept) = self.shelf.begin_read(&self.inner)?;
+            let (snapshot, kept) = self.shelf.begin_read(self.inner.reader())?;
             let kept = RefCell::new(kept);
             let mut graph = Graph::read(snapshot, &kept);
-            graph.watch = Watch::new(limits);
+            graph.watch = Watch::new(bounds)?;
             let rows = Engine::new(graph, parameters, plan.number, None).run(plan);
             self.shelf.put_back(kept.into_inner());
             rows?
@@ -378,8 +494,8 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// Fails if the file cannot be read, or is damaged so badly that the check
-    /// cannot go on.
+    /// Fails if the file cannot be read, is open to read only, or is damaged so badly that
+    /// the check cannot go on.
     pub fn check(&mut self) -> Result<Vec<String>> {
         no_panic(|| self.find_problems())
     }
@@ -389,16 +505,14 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// Fails if the file cannot be read or written. The data stays as it was then.
+    /// Fails if the file cannot be read or written, or if it is open to read only. The data
+    /// stays as it was then.
     pub fn compact(&mut self) -> Result<()> {
         // The snapshot on it would count as a query that still runs.
         self.shelf = Shelf::default();
         no_panic(|| {
-            while self
-                .inner
-                .compact(CompactionMode::Maximum)
-                .map_err(storage)?
-            {}
+            let inner = self.inner.writer()?;
+            while inner.compact(CompactionMode::Maximum).map_err(storage)? {}
             Ok(())
         })
     }
@@ -434,7 +548,7 @@ impl Database {
     pub fn back_up(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
         let is_new = !path.try_exists().map_err(storage)?
-            && no_panic(|| make_file(path, |new| copy(&self.inner, new)))?;
+            && no_panic(|| make_file(path, |new| copy(self.inner.reader(), new)))?;
         if is_new {
             Ok(())
         } else {
@@ -446,10 +560,10 @@ impl Database {
     fn find_problems(&mut self) -> Result<Vec<String>> {
         let mut found = Vec::new();
         self.shelf = Shelf::default();
-        if !self.inner.check_integrity().map_err(storage)? {
+        if !self.inner.writer()?.check_integrity().map_err(storage)? {
             found.push("the file did not match its checksums and was repaired".to_owned());
         }
-        let snapshot = Arc::new(Snapshot::new(&self.inner)?);
+        let snapshot = Arc::new(Snapshot::new(self.inner.reader())?);
         found.extend(Graph::read(snapshot, &RefCell::default()).contradictions()?);
         Ok(found)
     }
@@ -496,7 +610,7 @@ impl Transaction<'_> {
     /// [`Error::RolledBack`] if a query failed before.
     pub fn run_with(&mut self, query: &str, parameters: &Parameters) -> Result<Answer> {
         let database = self.database;
-        let result = database.run_in(Some(self), query, parameters, Limits::default());
+        let result = database.run_in(Some(self), query, parameters, Bounds::default());
         if result.is_err() {
             self.roll_back();
         }
@@ -528,12 +642,12 @@ impl Transaction<'_> {
         &mut self,
         plan: &Plan,
         parameters: &Parameters,
-        limits: Limits,
+        bounds: Bounds<'_>,
     ) -> Result<Vec<Row>> {
         let began = self.began;
         self.keep_open(|inner, kept| {
             let mut graph = Graph::write(inner, kept)?;
-            graph.watch = Watch::new(limits);
+            graph.watch = Watch::new(bounds)?;
             Engine::new(graph, parameters, plan.number, began).run(plan)
         })
     }
@@ -618,6 +732,15 @@ fn show_indexes(graph: &Graph<'_>) -> Result<Answer> {
         columns: ["label", "property", "unique"].map(String::from).into(),
         rows: rows.collect::<Result<_>>()?,
     })
+}
+
+fn not_opened(error: redb::DatabaseError) -> Error {
+    match error {
+        redb::DatabaseError::Storage(redb::StorageError::Io(e)) if e.kind() == Io::InvalidData => {
+            Error::NotDugum
+        }
+        other => storage(other),
+    }
 }
 
 /// Some damage makes redb panic, which must not end the program that uses the file. The
@@ -754,7 +877,7 @@ mod tests {
             ] {
                 database.run(query).unwrap();
             }
-            let transaction = database.inner.begin_write().unwrap();
+            let transaction = database.begin_write().unwrap().open.take().unwrap().0;
             damage(&transaction).unwrap();
             transaction.commit().unwrap();
             let found = database.check().unwrap();
@@ -799,7 +922,7 @@ mod tests {
                 let usual = database.run_with(&query, &parameters).unwrap();
                 let plan = database.plans()[&query].clone();
                 let kept = RefCell::new(Kept::without_room());
-                let (snapshot, _) = database.shelf.begin_read(&database.inner).unwrap();
+                let (snapshot, _) = database.shelf.begin_read(database.inner.reader()).unwrap();
                 let graph = Graph::read(snapshot, &kept);
                 let rows = Engine::new(graph, &parameters, plan.number, None)
                     .run(&plan)

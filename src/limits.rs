@@ -1,6 +1,7 @@
-//! Stops a query that takes too long or keeps too much in memory.
+//! Stops a query that takes too long, keeps too much in memory, or is not wanted any more.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::error::{ErrorKind, Result, failed};
@@ -22,44 +23,82 @@ pub struct Limits {
     pub rows: Option<usize>,
 }
 
-/// Watches over the limits of one query while it runs.
+/// All that can end a query early.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Bounds<'a> {
+    pub(crate) limits: Limits,
+    pub(crate) stop: Option<&'a AtomicBool>,
+}
+
+/// Watches over the bounds of one query while it runs.
 #[derive(Debug, Default)]
-pub(crate) struct Watch {
+pub(crate) struct Watch<'a> {
+    /// Whether there is anything to look for from time to time.
+    looks: bool,
     end: Option<Instant>,
-    limits: Limits,
+    bounds: Bounds<'a>,
     ticks: Cell<u32>,
 }
 
-impl Watch {
-    pub(crate) fn new(limits: Limits) -> Self {
-        Self {
-            // A time that no clock can show never comes.
-            end: limits
-                .time
-                .and_then(|time| Instant::now().checked_add(time)),
-            limits,
+impl<'a> Watch<'a> {
+    /// Fails if the query should stop before it has begun.
+    pub(crate) fn new(bounds: Bounds<'a>) -> Result<Self> {
+        // A time that no clock can show never comes.
+        let time = bounds.limits.time;
+        let end = time.and_then(|time| Instant::now().checked_add(time));
+        let watch = Self {
+            looks: end.is_some() || bounds.stop.is_some(),
+            end,
+            bounds,
             ticks: Cell::new(0),
+        };
+        watch.check_stop()?;
+        Ok(watch)
+    }
+
+    /// Fails if the time is over or somebody stopped the query. Every loop that can go on
+    /// for long calls this.
+    #[inline]
+    pub(crate) fn tick(&self) -> Result<()> {
+        if self.looks { self.count() } else { Ok(()) }
+    }
+
+    /// Apart from [`Self::tick`], as it would make queries without bounds slower there.
+    #[inline(never)]
+    fn count(&self) -> Result<()> {
+        let ticks = self.ticks.get().wrapping_add(1);
+        self.ticks.set(ticks);
+        if ticks.is_multiple_of(TICKS) {
+            self.look()
+        } else {
+            Ok(())
         }
     }
 
-    /// Fails if the time is over. Every loop that can go on for long calls this.
-    #[inline]
-    pub(crate) fn tick(&self) -> Result<()> {
-        let Some(end) = self.end else { return Ok(()) };
-        let ticks = self.ticks.get().wrapping_add(1);
-        self.ticks.set(ticks);
-        if ticks.is_multiple_of(TICKS) && Instant::now() >= end {
-            let time = self.limits.time.unwrap_or_default();
+    fn look(&self) -> Result<()> {
+        self.check_stop()?;
+        if self.end.is_some_and(|end| Instant::now() >= end) {
+            let time = self.bounds.limits.time.unwrap_or_default();
             let message = format!("the query took longer than {time:?}");
             return Err(failed(ErrorKind::LimitExceeded, "TimeLimit", message));
         }
         Ok(())
     }
 
+    fn check_stop(&self) -> Result<()> {
+        match self.bounds.stop {
+            Some(stop) if stop.load(Ordering::Relaxed) => {
+                let message = "the query was stopped";
+                Err(failed(ErrorKind::Stopped, "Stopped", message))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Fails if a query may not keep this many rows.
     #[inline]
     pub(crate) fn keep(&self, rows: usize) -> Result<()> {
-        match self.limits.rows {
+        match self.bounds.limits.rows {
             Some(most) if rows > most => {
                 let message = format!("the query keeps more than {most} rows in memory");
                 Err(failed(ErrorKind::LimitExceeded, "RowLimit", message))

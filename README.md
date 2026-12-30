@@ -33,12 +33,13 @@ dugum people.db "MATCH (a:Person)-[:KNOWS]->(b) RETURN a.name, b.name"
 dugum people.db < queries.cypher   # queries with a `;` after each
 dugum people.db --check            # looks for damage
 dugum people.db --compact          # makes the file smaller
+dugum people.db --read-only        # refuses queries that change something
 dugum backup people.db copy.db     # copies the database into a new file
 ```
 
 The columns have tabs between them. A file with queries stops at the first error; the queries before it stay done.
 
-A copy is a database like any other. To go back to it, use it in place of the first file. The program cannot copy a file that another process has open, such as `dugum serve`; a program that uses the library can copy its own database at any time with `Database::back_up`.
+A copy is a database like any other. To go back to it, use it in place of the first file. The program cannot copy a file that another process has open to write, such as `dugum serve` without `--read-only`; a program that uses the library can copy its own database at any time with `Database::back_up`.
 
 ### CSV
 
@@ -59,8 +60,8 @@ dugum serve people.db
 
 The page has an editor with suggestions from your data, and shows each result as a graph, a table or both. Select something in one and it is marked in the other. A double click on a node shows its neighbors. Results can be saved as CSV, JSON or PNG. It works with the keyboard alone, on a phone-sized screen, and in light and dark. The settings hold the theme, the sizes of texts and graphs, and whether queries are kept.
 
-- Only this computer can reach it, and other web pages cannot. There is no login: whoever uses this computer can read and change the data while it runs.
-- A query stops after 30 seconds, or after `--timeout`, and when it keeps more than 2,000,000 rows. There is no button to stop it earlier.
+- Only this computer can reach it, and other web pages cannot. There is no login: whoever uses this computer can read and change the data while it runs. With `--read-only`, nobody can change it.
+- A query stops after 30 seconds, or after `--timeout`, and when it keeps more than 2,000,000 rows. A button stops it earlier, and so does closing the page.
 - The table shows the first 5,000 rows and the graph the first 1,500 nodes, or fewer if the settings say so. The page says so when there are more.
 - `--port` chooses another port. For a database with the name `serve`, `backup` or `import`, write `./serve`.
 
@@ -93,7 +94,7 @@ transaction.commit()?;
 
 This is also the fast way to make many small changes, as only the commit waits for the disk.
 
-Pass values from outside as parameters, never as part of the text. `Database::run_within` stops a query that takes too long or keeps too many rows. `Database::add_procedure` lets queries `CALL` your own Rust code.
+Pass values from outside as parameters, never as part of the text. `Database::run_within` stops a query that takes too long or keeps too many rows, and `Database::run_until` also when another thread asks for it. `Database::open_read_only` opens a file that nothing may change. `Database::add_procedure` lets queries `CALL` your own Rust code.
 
 ## Indexes
 
@@ -133,7 +134,7 @@ With an index on `id`, the first step is `Look up (p:Person) by id in its index`
 - An index helps with `=`, `{id: 7}`, `<`, `<=`, `>`, `>=`, `IN` and `STARTS WITH`. `ENDS WITH` and `CONTAINS` read every node with the label.
 - An index also finds the first rows of `ORDER BY p.name LIMIT 10`, if `p` is from the first `MATCH` of a query that starts with it. With `DESC`, nodes without a value come first, so every `Person` needs a name, or the query a condition such as `p.name < 'M'`. Without a limit, all rows are sorted.
 - Relationships have no property index.
-- One process can have the file open at a time. In it, any number of threads can read while one writes.
+- One process can have the file open at a time, or any number of them if all only read. In a process, any number of threads can read while one writes.
 - The file grows in large steps and keeps the space of what was deleted. `--compact` or `Database::compact` gives it back.
 - The result of a query is kept in memory as a whole.
 - An open database keeps some of what it has read in memory: up to about 32 MB of relationships and labels, as much of nodes, and up to 65,536 values that were looked up in an index. Queries that run at the same time do not share it. A query that creates or deletes something, or changes labels, empties it; one that sets a property takes out only that node and what was looked up in an index.
@@ -141,7 +142,7 @@ With an index on `id`, the first step is `Look up (p:Person) by id in its index`
 - Very long queries are refused: at most 1000 clauses that read, and expressions nested 100 deep, or 250 deep in all clauses together. Clauses that only add or change data have no limit.
 - The power cuts are simulated. A disk that says it has saved data when it has not can still lose it.
 - There is no network protocol yet: `dugum serve` is only for its own page.
-- The time limit of a query cannot stop your own procedures or the commit at its end.
+- Neither a time limit nor a stop can end your own procedures, the making of an index, or the commit at the end of a query.
 
 ## Development
 

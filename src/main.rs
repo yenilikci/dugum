@@ -22,6 +22,10 @@ use dugum::{Answer, Database, Parameters, QueryError, Value};
     subcommand_negates_reqs = true,
     disable_help_subcommand = true
 )]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each is an option of the program"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -36,6 +40,9 @@ struct Cli {
     /// Make the file as small as it gets instead of running a query.
     #[arg(long, conflicts_with_all = ["query", "check"])]
     compact: bool,
+    /// Refuse queries that change something, and make no new database.
+    #[arg(long, conflicts_with_all = ["check", "compact"])]
+    read_only: bool,
     /// Show the rows as CSV.
     #[arg(long, conflicts_with_all = ["check", "compact"])]
     csv: bool,
@@ -56,6 +63,9 @@ enum Command {
         /// After how many seconds a query is stopped.
         #[arg(long, value_name = "SECONDS", default_value_t = 30)]
         timeout: u64,
+        /// Refuse queries that change something, and make no new database.
+        #[arg(long)]
+        read_only: bool,
     },
     /// Copy a database into a new file
     ///
@@ -141,7 +151,8 @@ fn run(cli: Cli) -> Result<(), Error> {
                 file,
                 port,
                 timeout,
-            } => serve(&file, port, Duration::from_secs(timeout)),
+                read_only,
+            } => serve(&file, port, Duration::from_secs(timeout), read_only),
             Command::Backup { file, to } => back_up(&file, &to),
             Command::Import {
                 file,
@@ -162,31 +173,41 @@ fn run(cli: Cli) -> Result<(), Error> {
     if cli.compact {
         return Ok(Database::open(&file)?.compact()?);
     }
-    let database = Database::open(&file)?;
+    let database = open(&file, cli.read_only)?;
     match cli.query {
         Some(query) => show(&database.run(&query)?, cli.csv),
         None => run_input(&database, cli.csv),
     }
 }
 
-fn serve(file: &Path, port: u16, time: Duration) -> Result<(), Error> {
+fn open(file: &Path, read_only: bool) -> Result<Database, Error> {
+    if !read_only {
+        return Ok(Database::open(file)?);
+    }
+    if !file.exists() {
+        return Err(Error::NoFile(file.to_owned()));
+    }
+    Ok(Database::open_read_only(file)?)
+}
+
+fn serve(file: &Path, port: u16, time: Duration, read_only: bool) -> Result<(), Error> {
     let (listener, address) = serve::listen(port).map_err(|error| Error::Port(port, error))?;
-    let database = Database::open(file)?;
+    let database = open(file, read_only)?;
     println!("{} is at http://{address}", file.display());
     println!("Press Ctrl-C to stop.");
     let name = file.file_name().unwrap_or_default().to_string_lossy();
-    serve::serve(&database, &listener, address.port(), &name, time);
+    let page = serve::page(&name, read_only);
+    serve::serve(&database, &listener, address.port(), &page, time);
     Ok(())
 }
 
 fn back_up(file: &Path, to: &Path) -> Result<(), Error> {
-    if !file.exists() {
-        return Err(Error::NoFile(file.to_owned()));
-    }
+    // This also works while other programs read the file.
+    let database = open(file, true)?;
     if to.exists() {
         return Err(Error::Exists(to.to_owned()));
     }
-    Ok(Database::open(file)?.back_up(to)?)
+    Ok(database.back_up(to)?)
 }
 
 fn import(file: &Path, csv: &Path, query: &str, separator: u8) -> Result<(), Error> {

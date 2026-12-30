@@ -16,6 +16,9 @@ pub enum Error {
     /// A query of the transaction failed before, which has undone all of its changes.
     #[error("an earlier query of the transaction failed, so all of its changes were undone")]
     RolledBack,
+    /// The database was opened to read only, so nothing can change it.
+    #[error("the database is open to read only")]
+    ReadOnly,
     /// The file is a database, but not one that dugum made.
     #[error("the file is not a dugum database")]
     NotDugum,
@@ -59,6 +62,8 @@ pub enum ErrorKind {
     Procedure,
     /// The query needs more than its [`Limits`](crate::Limits) allow.
     LimitExceeded,
+    /// Somebody stopped the query, see [`Database::run_until`](crate::Database::run_until).
+    Stopped,
 }
 
 impl fmt::Display for ErrorKind {
@@ -72,6 +77,7 @@ impl fmt::Display for ErrorKind {
             Self::EntityNotFound => "EntityNotFound",
             Self::Procedure => "ProcedureError",
             Self::LimitExceeded => "LimitExceeded",
+            Self::Stopped => "Stopped",
             Self::ConstraintVerificationFailed => "ConstraintVerificationFailed",
         })
     }

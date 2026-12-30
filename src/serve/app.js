@@ -101,18 +101,21 @@ const cord = () => make("span", { className: "cord", "aria-hidden": "true" });
 
 const plural = (count, one) => `${count.toLocaleString("en")} ${one}${count === 1 ? "" : "s"}`;
 
-/** Asks the database. `nodes` are ids that the query finds in `$nodes`. */
-async function ask(query, parameters = "", nodes = null) {
+/**
+ * Asks the database. `nodes` are ids that the query finds in `$nodes`. dugum stops the query
+ * when it notices that `signal` has closed the connection.
+ */
+async function ask(query, parameters = "", nodes = null, signal = null) {
   const parts = [query, parameters];
   if (nodes) parts.push(nodes.join(","));
-  let response;
   try {
-    response = await fetch("/query", { method: "POST", headers: { "X-Dugum": "1" }, body: parts.join("\0") });
+    const response = await fetch("/query", { method: "POST", headers: { "X-Dugum": "1" }, body: parts.join("\0"), signal });
+    if (!response.ok) return { error: await response.text() };
+    return await response.json();
   } catch {
+    if (signal?.aborted) return { error: "The query was stopped.", stopped: true };
     return { error: "dugum does not answer.", hint: "Start it again in the terminal, then run the query once more." };
   }
-  if (!response.ok) return { error: await response.text() };
-  return response.json();
 }
 
 // Text of a query
@@ -328,6 +331,7 @@ editor.addEventListener("keydown", (event) => {
 
 let answer = null;
 let isRunning = false;
+let stopping = null;
 
 const HINTS = {
   TimeLimit: "Add a LIMIT or start from fewer nodes. To allow more time, start dugum with --timeout.",
@@ -348,13 +352,25 @@ async function run() {
   makeRoom();
   $("run").setAttribute("aria-disabled", "true");
   const start = performance.now();
+  stopping = new AbortController();
+  // Most queries end before anybody could read the word.
+  const offer = setTimeout(() => { $("stop").hidden = false; }, 400);
   const clock = setInterval(() => { $("status").textContent = `Running for ${Math.round((performance.now() - start) / 1000)} s`; }, 1000);
   $("status").textContent = "Running";
-  const result = await ask(query, $("parameters-row").hidden ? "" : $("parameters").value);
+  const result = await ask(query, $("parameters-row").hidden ? "" : $("parameters").value, null, stopping.signal);
   clearInterval(clock);
+  clearTimeout(offer);
+  if (document.activeElement === $("stop")) $("run").focus();
+  $("stop").hidden = true;
   isRunning = false;
   $("run").removeAttribute("aria-disabled");
   remember(query.trim(), result);
+  if (result.stopped) {
+    $("status").textContent = `Stopped after ${((performance.now() - start) / 1000).toFixed(1)} s${changesData(query) ? ". Nothing was changed, unless it had just finished" : ""}`;
+    paint();
+    if (changesData(query)) loadSchema();
+    return;
+  }
   if (result.error) {
     $("status").textContent = "";
     if (result.line && editor.value === text) {
@@ -1860,6 +1876,7 @@ function showWelcome() {
 }
 
 $("run").addEventListener("click", run);
+$("stop").addEventListener("click", () => stopping.abort());
 $("run-key").textContent = RUN_KEY;
 $("parameters").addEventListener("keydown", (event) => { if (event.key === "Enter") run(); });
 for (const button of document.querySelectorAll("[data-view]")) button.addEventListener("click", () => { store.set("view", button.dataset.view); show(button.dataset.view); });

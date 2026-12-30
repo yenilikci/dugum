@@ -7,6 +7,12 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Added
 
 - `EXPLAIN` shows the steps of a query and whether it uses an index, and `PROFILE` also how many rows each step left.
+- `Database::open_read_only` and the option `--read-only` refuse every change. Any number of processes can read a file like this at the same time.
+- `Database::run_until` stops a query when another thread asks for it. The page of `dugum serve` has a button for that, and closing the page stops its queries too.
+
+### Changed
+
+- `dugum backup` also copies a file that other programs have open to read only.
 
 ## [0.2.0] - 2026-12-30
 

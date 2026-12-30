@@ -9,6 +9,8 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,6 +25,8 @@ const LONGEST_HEAD: u64 = 16 << 10;
 const LONGEST_BODY: u64 = 16 << 20;
 /// How long the browser can take to send a request or to read the answer.
 const PATIENCE: Duration = Duration::from_secs(30);
+/// How long it takes at most to notice that a query has ended.
+const GLANCE: Duration = Duration::from_millis(100);
 
 const PAGE: &str = include_str!("serve/index.html");
 const STYLE: &str = include_str!("serve/app.css");
@@ -40,10 +44,9 @@ pub(crate) fn serve(
     database: &Database,
     listener: &TcpListener,
     port: u16,
-    name: &str,
+    page: &str,
     time: Duration,
 ) {
-    let page = &page(name);
     let mut limits = Limits::default();
     limits.time = Some(time);
     limits.rows = Some(MOST_ROWS);
@@ -58,7 +61,7 @@ pub(crate) fn serve(
 }
 
 /// The page with the name of the file in it.
-fn page(name: &str) -> String {
+pub(crate) fn page(name: &str, read_only: bool) -> String {
     let mut safe = String::new();
     for c in name.chars() {
         match c {
@@ -68,7 +71,13 @@ fn page(name: &str) -> String {
             c => safe.push(c),
         }
     }
-    PAGE.replace("{file}", &safe)
+    let mode = if read_only {
+        "<span class=\"mode\">Read only</span>"
+    } else {
+        ""
+    };
+    // The name last, as it can be anything.
+    PAGE.replace("{mode}", mode).replace("{file}", &safe)
 }
 
 fn answer(
@@ -101,7 +110,8 @@ fn answer(
         ("POST", "/query") => {
             let mut body = String::new();
             input.take(request.length).read_to_string(&mut body)?;
-            let json = run(database, &body, limits);
+            let query = Query::watched(database, stream, limits)?;
+            let json = query.run(&body);
             return reply(stream, "200 OK", "application/json", &json);
         }
         _ => {
@@ -195,46 +205,84 @@ impl Request {
     }
 }
 
-/// Runs the query of a request. After it, each after a zero byte, can come the parameters
-/// as a map in openCypher and the ids of the nodes for `$nodes`.
-fn run(database: &Database, body: &str, limits: Limits) -> String {
-    let mut parts = body.split('\0');
-    let query = parts.next().unwrap_or_default();
-    let start = Instant::now();
-    let result = parameters(database, parts.next(), limits)
-        .map(|mut parameters| {
+/// A query that stops when the page does not wait for it any more: after its button to stop,
+/// or when somebody closes it.
+struct Query<'d> {
+    database: &'d Database,
+    limits: Limits,
+    /// True when there is nobody to answer.
+    stop: Arc<AtomicBool>,
+}
+
+impl<'d> Query<'d> {
+    fn watched(database: &'d Database, stream: &TcpStream, limits: Limits) -> io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let query = Self {
+            database,
+            limits,
+            stop: stop.clone(),
+        };
+        let stream = stream.try_clone()?;
+        stream.set_read_timeout(Some(GLANCE))?;
+        // It is not waited for, as an answer should not take that much longer.
+        thread::Builder::new().spawn(move || {
+            // The query has the only other one.
+            while Arc::strong_count(&stop) > 1 {
+                match stream.peek(&mut [0]) {
+                    // Which of the two it is depends on the system.
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) => {}
+                    // The browser sends nothing more, so this is not for us.
+                    Ok(1..) => return,
+                    Ok(0) | Err(_) => return stop.store(true, Ordering::Relaxed),
+                }
+            }
+        })?;
+        Ok(query)
+    }
+
+    fn ask(&self, query: &str, parameters: &Parameters) -> Result<Answer, dugum::Error> {
+        let Self {
+            database, limits, ..
+        } = self;
+        database.run_until(&self.stop, *limits, query, parameters)
+    }
+
+    /// After the text of the query, each after a zero byte, can come the parameters as a map
+    /// in openCypher and the ids of the nodes for `$nodes`.
+    fn run(&self, body: &str) -> String {
+        let mut parts = body.split('\0');
+        let query = parts.next().unwrap_or_default();
+        let start = Instant::now();
+        let result = self.parameters(parts.next()).and_then(|mut parameters| {
             if let Some(ids) = parts.next() {
                 parameters.insert("nodes".to_owned(), nodes(ids));
             }
-            parameters
-        })
-        .and_then(|parameters| {
-            let answer = database.run_within(limits, query, &parameters);
+            let answer = self.ask(query, &parameters);
             answer.map_err(|error| Failure::new(&error))
         });
-    match result {
-        Ok(answer) => show(&answer, start.elapsed()),
-        Err(failure) => failure.show(),
+        match result {
+            Ok(answer) => show(&answer, start.elapsed()),
+            Err(failure) => failure.show(),
+        }
     }
-}
 
-/// The database itself reads the map, so every value of openCypher can be in it.
-fn parameters(
-    database: &Database,
-    text: Option<&str>,
-    limits: Limits,
-) -> Result<Parameters, Failure> {
-    let text = text.unwrap_or_default().trim();
-    if text.is_empty() {
-        return Ok(Parameters::new());
-    }
-    let query = format!("RETURN {text} AS parameters");
-    let answer = database.run_within(limits, &query, &Parameters::new());
-    match answer.map(|answer| answer.rows.into_iter().flatten().next()) {
-        Ok(Some(Value::Map(map))) => Ok(map),
-        Ok(_) => Err(Failure::of_parameters("they have to be a map")),
-        Err(dugum::Error::Query(error)) => Err(Failure::of_parameters(&error.message)),
-        Err(error) => Err(Failure::new(&error)),
+    /// The database itself reads the map, so every value of openCypher can be in it.
+    fn parameters(&self, text: Option<&str>) -> Result<Parameters, Failure> {
+        let text = text.unwrap_or_default().trim();
+        if text.is_empty() {
+            return Ok(Parameters::new());
+        }
+        let answer = self.ask(&format!("RETURN {text} AS parameters"), &Parameters::new());
+        match answer.map(|answer| answer.rows.into_iter().flatten().next()) {
+            Ok(Some(Value::Map(map))) => Ok(map),
+            Ok(_) => Err(Failure::of_parameters("they have to be a map")),
+            Err(dugum::Error::Query(error)) => Err(Failure::of_parameters(&error.message)),
+            Err(error) => Err(Failure::new(&error)),
+        }
     }
 }
 

@@ -2884,6 +2884,115 @@ fn profile_counts_the_rows_after_each_step() {
     assert_eq!(rows(query), [10, 10, 10, 3]);
 }
 
+#[test]
+fn a_database_that_is_read_only_never_changes() {
+    let folder = Folder::new();
+    let path = folder.0.join("graph.db");
+    let is_missing = Database::open_read_only(&path);
+    assert!(matches!(is_missing, Err(Error::Storage(_))));
+    assert_eq!(folder.files(), Vec::<String>::new());
+
+    let writer = Database::open(&path).unwrap();
+    writer.run("CREATE INDEX FOR (a:A) ON (a.i)").unwrap();
+    writer.run("CREATE (:A {i: 1})-[:R]->(:B)").unwrap();
+    assert!(Database::open_read_only(&path).is_err());
+    drop(writer);
+
+    let before = fs::read(&path).unwrap();
+    let mut database = Database::open_read_only(&path).unwrap();
+    let other = Database::open_read_only(&path).unwrap();
+    assert!(Database::open(&path).is_err());
+    let count = "MATCH (a:A {i: 1})-->(b) RETURN count(b)";
+    for query in [
+        "CREATE (:A)",
+        "MATCH (a:A) SET a.i = 2",
+        "MERGE (:A {i: 1})",
+        "PROFILE MATCH (n) DETACH DELETE n",
+        "CREATE INDEX FOR (b:B) ON (b.i)",
+        "DROP INDEX IF EXISTS FOR (b:B) ON (b.i)",
+    ] {
+        let answer = database.run(query);
+        assert!(matches!(answer, Err(Error::ReadOnly)), "{query}");
+        assert_eq!(ask(&database, count), 1.into(), "{query}");
+    }
+    assert!(matches!(database.begin(), Err(Error::ReadOnly)));
+    assert!(matches!(database.check(), Err(Error::ReadOnly)));
+    assert!(matches!(database.compact(), Err(Error::ReadOnly)));
+    for query in ["EXPLAIN CREATE (:A)", "SHOW INDEXES"] {
+        assert_eq!(database.run(query).unwrap().rows.len(), 1, "{query}");
+    }
+    let copy = folder.0.join("copy.db");
+    other.back_up(&copy).unwrap();
+    assert_eq!(ask(&Database::open(&copy).unwrap(), count), 1.into());
+    drop((database, other));
+    assert!(fs::read(&path).unwrap() == before);
+
+    fs::write(&path, "text").unwrap();
+    let is_other = Database::open_read_only(&path);
+    assert!(matches!(is_other, Err(Error::NotDugum)));
+}
+
+#[test]
+fn a_query_can_be_stopped() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let database = Database::in_memory().unwrap();
+    let run = |stop: &AtomicBool, query: &str| match database.run_until(
+        stop,
+        Limits::default(),
+        query,
+        &Parameters::new(),
+    ) {
+        Err(Error::Query(error)) => Err((error.kind, error.code)),
+        answer => Ok(answer.unwrap().rows.len()),
+    };
+    let stop = AtomicBool::new(false);
+    assert_eq!(
+        run(&stop, "UNWIND range(1, 500) AS i CREATE (:N) RETURN i"),
+        Ok(500)
+    );
+    let stopped = Err((ErrorKind::Stopped, "Stopped"));
+    for query in [
+        "UNWIND range(1, 1000000) AS i UNWIND range(1, 1000000) AS j RETURN count(j)",
+        "MATCH (a:N), (b:N), (c:N), (d:N) RETURN count(a.i + b.i + c.i + d.i)",
+        "UNWIND range(1, 1000000) AS i UNWIND range(1, 1000000) AS j CREATE (:M)",
+    ] {
+        stop.store(false, Ordering::Relaxed);
+        let answer = std::thread::scope(|scope| {
+            let running = scope.spawn(|| run(&stop, query));
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert!(!running.is_finished(), "{query}");
+            stop.store(true, Ordering::Relaxed);
+            running.join().unwrap()
+        });
+        assert_eq!(answer, stopped, "{query}");
+    }
+    // Also a short one, if it has not begun.
+    assert_eq!(run(&stop, "CREATE (:M)"), stopped);
+    assert_eq!(ask(&database, "MATCH (n) RETURN count(n)"), 500.into());
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn the_program_can_read_only() {
+    let folder = Folder::new();
+    let path = folder.0.join("graph.db");
+    let run = |query: &str, more: &[&str]| {
+        let mut arguments = vec![path.as_os_str(), query.as_ref()];
+        arguments.extend(more.iter().map(std::ffi::OsStr::new));
+        program(&arguments, "")
+    };
+    let (good, _, errors) = run("RETURN 1", &["--read-only"]);
+    assert!(!good && errors.contains("there is no file"), "{errors}");
+    assert_eq!(folder.files(), Vec::<String>::new());
+    let ok = |shown: &str| (true, shown.to_owned(), String::new());
+    assert_eq!(run("CREATE (:A)", &[]), ok(""));
+    let (good, _, errors) = run("CREATE (:A)", &["--read-only"]);
+    assert!(!good && errors.contains("read only"), "{errors}");
+    let count = "MATCH (a:A) RETURN count(a) AS n";
+    assert_eq!(run(count, &["--read-only"]), ok("n\n1\n"));
+}
+
 #[cfg(feature = "cli")]
 #[test]
 fn the_program_makes_backups() {

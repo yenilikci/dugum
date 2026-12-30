@@ -112,7 +112,7 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    pub(crate) fn new(database: &redb::Database) -> Result<Self> {
+    pub(crate) fn new(database: &dyn ReadableDatabase) -> Result<Self> {
         let transaction = database.begin_read().map_err(storage)?;
         let tables = ReadTables {
             names: transaction.open_table(NAMES).map_err(storage)?,
@@ -377,7 +377,10 @@ impl Shelf {
     }
 
     /// Starts to read, with what is kept of exactly the state in the snapshot.
-    pub(crate) fn begin_read(&self, database: &redb::Database) -> Result<(Arc<Snapshot>, Kept)> {
+    pub(crate) fn begin_read(
+        &self,
+        database: &dyn ReadableDatabase,
+    ) -> Result<(Arc<Snapshot>, Kept)> {
         // No commit can start or end while this has the lock.
         let mut shelved = self.lock();
         if shelved.commits > 0 {
@@ -466,7 +469,7 @@ pub(crate) struct Graph<'t> {
     pub(crate) indexes: Vec<Index>,
     /// Where a unique index has to be checked before the commit.
     unchecked: BTreeSet<Place>,
-    pub(crate) watch: Watch,
+    pub(crate) watch: Watch<'t>,
 }
 
 /// Finds the nodes with a label by the value of a property.
@@ -538,9 +541,25 @@ pub(crate) fn prepare(database: &redb::Database) -> Result<()> {
     transaction.commit().map_err(storage)
 }
 
+/// Checks that a file that cannot be changed is one of ours. No release wrote a format before
+/// this one, so nothing is missing in it.
+pub(crate) fn recognize(database: &dyn ReadableDatabase) -> Result<()> {
+    let transaction = database.begin_read().map_err(storage)?;
+    let meta = transaction.open_table(META).map_err(|_| Error::NotDugum)?;
+    let found = meta.get("format").map_err(storage)?.map(|v| v.value());
+    match found {
+        Some(FORMAT) => Ok(()),
+        Some(found) if found > FORMAT => Err(Error::NewerFormat {
+            found,
+            supported: FORMAT,
+        }),
+        _ => Err(Error::NotDugum),
+    }
+}
+
 /// Copies everything into a new file that has no tables yet. Meanwhile others can read and
 /// write; the copy has the graph as it was at the start.
-pub(crate) fn copy(from: &redb::Database, to: &redb::Database) -> Result<()> {
+pub(crate) fn copy(from: &dyn ReadableDatabase, to: &redb::Database) -> Result<()> {
     fn table<K: Key + 'static, V: redb::Value + 'static>(
         from: &ReadTransaction,
         to: &WriteTransaction,
