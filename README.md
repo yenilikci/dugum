@@ -108,6 +108,26 @@ DROP INDEX IF EXISTS FOR (p:Person) ON (p.name);
 
 A constraint is an index that also refuses a second node with the same value. It is checked at the end of each query. openCypher has no commands for indexes; these are the ones of Neo4j, without names.
 
+## Why is a query slow?
+
+`EXPLAIN` before a query shows its steps without running it, and so whether it uses an index:
+
+```cypher
+EXPLAIN MATCH (p:Person {id: 7})-[:KNOWS]->(f) RETURN f.name;
+// step                                       estimate
+// 'Read every (p:Person), test 1 condition'  1000
+// 'Follow (p)-[:KNOWS]->(f)'                 null
+// 'Compute 1 value'                          null
+```
+
+With an index on `id`, the first step is `Look up (p:Person) by id in its index`. `estimate` is about how many nodes a search starts from.
+
+`PROFILE` runs the query, **also its changes**, and shows the steps instead of the result. The column `rows` has how many rows were left after each step. It is null where dugum only counted relationships and made no rows.
+
+- Both need the parameters of the query, as the best way can depend on them.
+- `EXPLAIN` shows the way for the graph as it is now. A query that changes the graph can go on in another way. With `ORDER BY` and `LIMIT`, a query can also find out on its way that an index is of no use; `PROFILE` shows what it did.
+- Patterns inside of expressions, such as `EXISTS { ... }`, are not shown, and neither is the time of each step.
+
 ## Limits
 
 - An index helps with `=`, `{id: 7}`, `<`, `<=`, `>`, `>=`, `IN` and `STARTS WITH`. `ENDS WITH` and `CONTAINS` read every node with the label.

@@ -16,7 +16,7 @@ use crate::error::{Error, ErrorKind, QueryError, Result, failed, storage};
 use crate::lexer::{Spot, tokens};
 use crate::limits::{Limits, Watch};
 use crate::parser::parse;
-use crate::plan::{Plan, Procedures, plan};
+use crate::plan::{Mode, Plan, Procedures, plan};
 use crate::procedure::Procedure;
 use crate::store::{Graph, Index, Kept, Shelf, Snapshot, copy, prepare};
 use crate::value::Value;
@@ -252,8 +252,10 @@ impl Database {
         parameters: &Parameters,
         limits: Limits,
     ) -> Result<Answer> {
-        let parsed = match parse(query, tokens)? {
-            Statement::Query(parsed) => parsed,
+        let (parsed, mode) = match parse(query, tokens)? {
+            Statement::Query(parsed) => (parsed, Mode::Run),
+            Statement::Explain(parsed, false) => (parsed, Mode::Explain),
+            Statement::Explain(parsed, true) => (parsed, Mode::Profile),
             Statement::ChangeIndex(change) => {
                 if let Some(transaction) = transaction {
                     transaction.change_index(&change)?;
@@ -274,7 +276,7 @@ impl Database {
                 return show_indexes(&Graph::read(snapshot, &RefCell::default()));
             }
         };
-        let plan = plan(&parsed, query, &self.procedures)?;
+        let plan = plan(&parsed, mode, query, &self.procedures)?;
         if query.len() > LONGEST_KEPT_QUERY {
             return self.run_plan(transaction, &plan, parameters, limits);
         }
@@ -325,7 +327,7 @@ impl Database {
             rows?
         };
         Ok(Answer {
-            columns: plan.columns.clone(),
+            columns: plan.shown_columns(),
             rows,
         })
     }

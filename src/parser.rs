@@ -161,6 +161,11 @@ impl Parser<'_> {
         if self.words("SHOW INDEXES") {
             return Ok(Statement::ShowIndexes);
         }
+        for (word, runs) in [("EXPLAIN", false), ("PROFILE", true)] {
+            if self.words(word) {
+                return Ok(Statement::Explain(self.query()?, runs));
+            }
+        }
         let create = self.is_word(0, "CREATE");
         let unique = self.is_word(1, "CONSTRAINT");
         // `CREATE index = (a)` names a path.

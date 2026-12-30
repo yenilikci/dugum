@@ -18,6 +18,7 @@ use crate::value::Value;
 
 #[derive(Debug)]
 pub(crate) struct Plan {
+    pub(crate) mode: Mode,
     pub(crate) columns: Vec<String>,
     /// The steps of each part of a union.
     pub(crate) parts: Vec<Vec<Step>>,
@@ -30,6 +31,27 @@ pub(crate) struct Plan {
     pub(crate) depth: usize,
     /// Different for each plan.
     pub(crate) number: u64,
+}
+
+/// What to do with a plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Run,
+    /// Shows the steps.
+    Explain,
+    /// Runs it, and shows the steps with their rows.
+    Profile,
+}
+
+impl Plan {
+    /// The columns of the answer.
+    pub(crate) fn shown_columns(&self) -> Vec<String> {
+        match self.mode {
+            Mode::Run => self.columns.clone(),
+            Mode::Explain => ["step", "estimate"].map(String::from).into(),
+            Mode::Profile => ["step", "estimate", "rows"].map(String::from).into(),
+        }
+    }
 }
 
 /// The number of the next plan.
@@ -175,6 +197,7 @@ impl Pattern {
 
 #[derive(Debug)]
 pub(crate) struct NodePattern {
+    pub(crate) name: Option<String>,
     pub(crate) slot: usize,
     /// Whether the slot had a value before this pattern.
     pub(crate) bound: bool,
@@ -185,6 +208,7 @@ pub(crate) struct NodePattern {
 
 #[derive(Debug)]
 pub(crate) struct RelationshipPattern {
+    pub(crate) name: Option<String>,
     pub(crate) slot: usize,
     pub(crate) bound: bool,
     pub(crate) types: Vec<String>,
@@ -332,7 +356,12 @@ struct Planner<'a> {
     parts: usize,
 }
 
-pub(crate) fn plan(query: &ast::Query, text: &str, procedures: &Procedures) -> Result<Plan> {
+pub(crate) fn plan(
+    query: &ast::Query,
+    mode: Mode,
+    text: &str,
+    procedures: &Procedures,
+) -> Result<Plan> {
     let mut planner = Planner {
         text,
         procedures,
@@ -358,10 +387,11 @@ pub(crate) fn plan(query: &ast::Query, text: &str, procedures: &Procedures) -> R
         planner.query(query)?
     };
     Ok(Plan {
+        mode,
         columns,
         parts,
         distinct: !query.union_all && query.parts.len() > 1,
-        writes: planner.writes,
+        writes: planner.writes && mode != Mode::Explain,
         parameters: planner.parameters,
         depth: planner.deepest + planner.steps + planner.relationships + planner.parts,
         number: NUMBERS.fetch_add(1, Ordering::Relaxed),
@@ -704,6 +734,7 @@ impl Planner<'_> {
     ) -> Result<usize> {
         let labels = node.labels.clone();
         let mut new = NodePattern {
+            name: node.name.clone(),
             slot: 0,
             bound: false,
             labels,
@@ -780,6 +811,7 @@ impl Planner<'_> {
             Kind::Relationship
         };
         let mut new = RelationshipPattern {
+            name: name.clone(),
             slot: 0,
             bound: false,
             types: types.clone(),

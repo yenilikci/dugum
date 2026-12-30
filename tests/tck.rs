@@ -252,6 +252,29 @@ fn cells(line: &str) -> Vec<String> {
 
 // Running a scenario
 
+/// The steps of a query have to fit its answer: `PROFILE` ends with as many rows, and
+/// neither fails where the query does not.
+fn check_steps(
+    runs: bool,
+    shown: &Result<Answer, Error>,
+    result: &Result<Answer, Error>,
+) -> Result<(), String> {
+    match (shown, result) {
+        (Ok(shown), Ok(answer)) if runs && !answer.columns.is_empty() => {
+            let last = shown.rows.last().and_then(|row| row.last());
+            let wanted = Value::from(i64::try_from(answer.rows.len()).unwrap());
+            if last == Some(&wanted) {
+                Ok(())
+            } else {
+                Err(format!("{:?} instead of {wanted} rows", shown.rows))
+            }
+        }
+        (Err(error), Ok(_)) => Err(error.to_string()),
+        (Ok(_), Err(error)) if runs => Err(format!("no error instead of {error}")),
+        _ => Ok(()),
+    }
+}
+
 impl Scenario {
     fn run(&self) -> Result<(), String> {
         let mut database = Database::in_memory().unwrap();
@@ -274,7 +297,17 @@ impl Scenario {
                 "executing query" | "executing control query" => {
                     query = &step.query;
                     before = Graph::of(&database)?;
+                    let shown = [("EXPLAIN", false), ("PROFILE", true)].map(|(word, runs)| {
+                        // Without a commit, it changes nothing.
+                        let mut transaction = database.begin().unwrap();
+                        let answer = transaction.run_with(&format!("{word} {query}"), &parameters);
+                        (word, runs, answer)
+                    });
                     result = database.run_with(query, &parameters);
+                    for (word, runs, shown) in shown {
+                        check_steps(runs, &shown, &result)
+                            .map_err(|problem| format!("{word} {query}\n  => {problem}"))?;
+                    }
                 }
                 "the result should be empty" => {
                     let answer = result.as_ref().map_err(|e| explain(e.to_string()))?;

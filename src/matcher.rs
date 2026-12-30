@@ -14,9 +14,10 @@ use crate::dense::Hop;
 use crate::engine::{Engine, Row};
 use crate::error::Result;
 use crate::eval::wrong_type;
+use crate::explain::{Line, arrow, count, node};
 use crate::plan::{Aggregate, AggregateKind, Expr, NodePattern, Pattern, RelationshipPattern};
 use crate::store::{Direction, Graph, Index};
-use crate::value::{Node, Path, Relationship, Value};
+use crate::value::{Name, Node, Path, Relationship, Value};
 
 /// How many nodes are taken to share a value in an index that is not unique.
 // shortcut: a guess, count the values of an index once routes start at the wrong end
@@ -105,9 +106,31 @@ impl<'a> ByProperty<'a> {
     }
 }
 
+/// Whether a search can go in the order of an index.
+pub(crate) enum InOrder {
+    /// No, the usual way is better.
+    No,
+    /// There is nothing to find.
+    Empty,
+    Search(Box<SearchInOrder>),
+}
+
+pub(crate) struct SearchInOrder {
+    index: Index,
+    ranges: Vec<KeyRange>,
+    /// Whether the ranges have all nodes that can fit.
+    has_all: bool,
+    /// How many nodes to look at before the usual way is better.
+    left: u64,
+    row: Row,
+    pub(crate) route: Arc<Option<Route>>,
+}
+
 #[derive(Debug)]
 struct Move {
     go: Go,
+    /// About how many nodes it finds, if it looks for one on its own.
+    estimate: Option<u64>,
     /// Nodes that this move reaches, with the labels that they need.
     reached: Vec<(usize, Vec<u32>)>,
     /// Places in [`Pattern::tests`] that can be tested after this move.
@@ -186,8 +209,9 @@ impl Engine<'_> {
         if !has_all_bound(pattern, &row)? {
             return Ok(true);
         }
-        let route = self.route(pattern)?;
-        let Some(route) = &*route else {
+        let shared = self.route(pattern)?;
+        let Some(route) = &*shared else {
+            self.trace_search(pattern, &shared, None, &[Some(0)])?;
             return Ok(true);
         };
         row.resize(pattern.width, Value::Null);
@@ -205,7 +229,7 @@ impl Engine<'_> {
             let follows = &route.follows[tail.first..];
             Counter::new(&self.graph, follows, pattern.nodes.len(), tail.end)
         });
-        Search {
+        let mut search = Search {
             engine: self,
             pattern,
             route,
@@ -214,9 +238,129 @@ impl Engine<'_> {
             walks,
             counter,
             takes_nodes: group.is_some(),
+            tally: self.tally(route),
             found,
+        };
+        let go_on = search.go(0)?;
+        if let Some(tally) = search.tally {
+            let mut rows: Vec<_> = tally.into_iter().map(Some).collect();
+            // The counter only knows how many rows its last move finds.
+            if let Some(counter) = &search.counter {
+                let end = route.moves.len();
+                rows[end - counter.len()..end - 1].fill(None);
+            }
+            self.trace_search(pattern, &shared, None, &rows)?;
         }
-        .go(0)
+        Ok(go_on)
+    }
+
+    /// Room to count the rows after each move and at the end, if somebody asks for them.
+    fn tally(&self, route: &Route) -> Option<Vec<u64>> {
+        self.trace.as_ref().map(|_| vec![0; route.moves.len() + 1])
+    }
+
+    /// A line for each move of a route and one for its end. What does nothing has none.
+    pub(crate) fn describe_route(
+        &self,
+        pattern: &Pattern,
+        route: Option<&Route>,
+        order: Option<&ByProperty<'_>>,
+    ) -> Result<Vec<Option<Line>>> {
+        let line = |text, estimate| {
+            Some(Line {
+                text,
+                estimate,
+                rows: Some(0),
+            })
+        };
+        let Some(route) = route else {
+            let text = "Find nothing, as no node has one of the labels";
+            return Ok(vec![line(text.to_owned(), Some(0))]);
+        };
+        let tested = |tests: usize| match tests {
+            0 => String::new(),
+            tests => format!(", test {}", count(tests, "condition")),
+        };
+        let mut lines = Vec::new();
+        for (at, step) in route.moves.iter().enumerate() {
+            let mut tests = step.tests.len();
+            let text = match &step.go {
+                Go::Stay => {
+                    let first = order.and_then(|order| {
+                        let first = pattern.nodes.iter().position(|n| n.slot == order.slot)?;
+                        Some((first, order))
+                    });
+                    let needs = step.reached.iter().filter(|reached| !reached.1.is_empty());
+                    let needs: Vec<_> = needs.map(|(at, _)| node(pattern, *at, false)).collect();
+                    match first {
+                        Some((first, order)) if at == 0 => {
+                            let way = if order.descending { ", backwards" } else { "" };
+                            let node = node(pattern, first, false);
+                            let name = Name(order.name);
+                            format!("Read {node} in the order of the index on {name}{way}")
+                        }
+                        _ if needs.is_empty() && tests == 0 => {
+                            lines.push(None);
+                            continue;
+                        }
+                        _ if needs.is_empty() => {
+                            lines.push(line(format!("Test {}", count(tests, "condition")), None));
+                            continue;
+                        }
+                        _ => format!("Check {}", needs.join(", ")),
+                    }
+                }
+                Go::Scan { node: at, .. } => format!("Read every {}", node(pattern, *at, false)),
+                Go::Seek {
+                    node: at,
+                    property,
+                    conditions,
+                    ..
+                } => {
+                    tests -= step
+                        .tests
+                        .iter()
+                        .filter(|test| conditions.iter().any(|c| c.test == **test))
+                        .count();
+                    let how = match conditions.first().map(|c| c.operator) {
+                        Some(Operator::Equal) => "",
+                        Some(Operator::In) => "a list of ",
+                        _ => "a range of ",
+                    };
+                    let name = self.graph.name(*property)?;
+                    let node = node(pattern, *at, false);
+                    format!("Look up {node} by {how}{} in its index", Name(&name))
+                }
+                Go::Expand {
+                    relationship,
+                    backwards,
+                    closes,
+                    ..
+                } => {
+                    let RelationshipPattern { from, to, .. } = pattern.relationships[*relationship];
+                    let (from, to) = if *backwards { (to, from) } else { (from, to) };
+                    let verb = if *closes { "Check" } else { "Follow" };
+                    let from = node(pattern, from, true);
+                    let arrow = arrow(pattern, *relationship, *backwards);
+                    format!("{verb} {from}{arrow}{}", node(pattern, to, *closes))
+                }
+                Go::Ends { relationship, .. } => {
+                    let RelationshipPattern { from, to, .. } = pattern.relationships[*relationship];
+                    let arrow = arrow(pattern, *relationship, false);
+                    let [from, to] = [from, to].map(|at| node(pattern, at, false));
+                    format!("Go to the ends of {from}{arrow}{to}")
+                }
+            };
+            lines.push(line(text + &tested(tests), step.estimate));
+        }
+        lines.push(match route.last_tests.len() {
+            0 => None,
+            tests => line(
+                format!("Test {} on the whole path", count(tests, "condition")),
+                None,
+            ),
+        });
+        Ok(lines)
     }
 
     /// Calls `found` with rows that fit, in the order of a property, until none that is left
@@ -231,55 +375,20 @@ impl Engine<'_> {
         most: u64,
         found: &mut dyn FnMut(&mut Row) -> Result<u64>,
     ) -> Result<bool> {
-        let is_node = |n: &NodePattern| n.slot == order.slot && !n.bound;
-        let Some(first) = pattern.nodes.iter().position(is_node) else {
-            return Ok(false);
+        let search = match self.in_order(pattern, row, order, most)? {
+            InOrder::No => return Ok(false),
+            InOrder::Empty => return Ok(true),
+            InOrder::Search(search) => *search,
         };
-        let Some(index) = self.index_for(&pattern.nodes[first], order.name)? else {
-            return Ok(false);
-        };
-        if !has_all_bound(pattern, row)? {
-            return Ok(true);
-        }
-        let route = self.route(pattern)?;
-        let Some(route) = &*route else {
-            return Ok(true);
-        };
-        // The usual way is as good if it starts from so few nodes.
-        if route.starts <= most {
-            return Ok(false);
-        }
-        // Most nodes may turn out not to fit. After this many the usual way is better, as
-        // it reads them in the order in which they are stored.
-        let mut left = (route.starts / GIVE_UP).saturating_add(most.saturating_mul(2));
-
-        let mut row = row.clone();
-        row.resize(pattern.width, Value::Null);
-        let known: Vec<bool> = pattern.nodes.iter().map(|n| n.bound).collect();
-        let open: Vec<usize> = (0..pattern.relationships.len()).collect();
-        let unknown = unknown_slots(pattern, &known, &open);
-        let mut conditions = conditions(pattern, order.slot, order.name, &unknown);
-        conditions.retain(|condition| condition.operator != Operator::In);
-        // Without a condition, the nodes that the index does not list are the last ones, or
-        // the first in descending order.
-        let has_all = !conditions.is_empty() || self.graph.lists_all(index)?;
-        if order.descending && !has_all {
-            return Ok(false);
-        }
-        let mut ranges: Vec<KeyRange> = if conditions.is_empty() {
-            sorted_keys().collect()
-        } else if let Some((ranges, _)) = self.key_ranges(pattern, &conditions, &mut row) {
-            ranges
-        } else {
-            return Ok(false);
-        };
-        if order.descending {
-            ranges.reverse();
-        }
-
-        let given = Some((first, index.label));
-        let route = self.kept_route(order.address, || self.find_route(pattern, given))?;
-        let Some(route) = &*route else {
+        let SearchInOrder {
+            index,
+            ranges,
+            has_all,
+            mut left,
+            row,
+            route: shared,
+        } = search;
+        let Some(route) = &*shared else {
             return Ok(true);
         };
         let rows = Cell::new(0);
@@ -292,12 +401,15 @@ impl Engine<'_> {
             walks: vec![Vec::new(); pattern.relationships.len()],
             counter: None,
             takes_nodes: false,
+            tally: self.tally(route),
             found: &mut |row, _| {
                 rows.set(found(row)?);
                 Ok(true)
             },
         };
         let mut last = Vec::new();
+        let mut is_stopped = false;
+        let mut is_found = has_all;
         for range in &ranges {
             let mut is_done = false;
             let mut visit = |key: &[u8], id| {
@@ -320,10 +432,87 @@ impl Engine<'_> {
                 .graph
                 .each_entry(index, range, order.descending, &mut visit)?
             {
-                return Ok(is_done);
+                is_stopped = true;
+                is_found = is_done;
+                break;
             }
         }
-        Ok(has_all || rows.get() >= most)
+        is_found |= !is_stopped && rows.get() >= most;
+        // Otherwise the usual way starts again.
+        if is_found && let Some(tally) = search.tally {
+            let tally: Vec<_> = tally.into_iter().map(Some).collect();
+            self.trace_search(pattern, &shared, Some(order), &tally)?;
+        }
+        Ok(is_found)
+    }
+
+    /// Decides whether [`Self::matches_in_order`] is of use, and prepares it.
+    pub(crate) fn in_order(
+        &self,
+        pattern: &Pattern,
+        row: &Row,
+        order: &ByProperty<'_>,
+        most: u64,
+    ) -> Result<InOrder> {
+        let is_node = |n: &NodePattern| n.slot == order.slot && !n.bound;
+        let Some(first) = pattern.nodes.iter().position(is_node) else {
+            return Ok(InOrder::No);
+        };
+        let Some(index) = self.index_for(&pattern.nodes[first], order.name)? else {
+            return Ok(InOrder::No);
+        };
+        if !has_all_bound(pattern, row)? {
+            return Ok(InOrder::Empty);
+        }
+        let route = self.route(pattern)?;
+        let Some(route) = &*route else {
+            return Ok(InOrder::Empty);
+        };
+        // The usual way is as good if it starts from so few nodes.
+        if route.starts <= most {
+            return Ok(InOrder::No);
+        }
+        // Most nodes may turn out not to fit. After this many the usual way is better, as
+        // it reads them in the order in which they are stored.
+        let left = (route.starts / GIVE_UP).saturating_add(most.saturating_mul(2));
+
+        let mut row = row.clone();
+        row.resize(pattern.width, Value::Null);
+        let known: Vec<bool> = pattern.nodes.iter().map(|n| n.bound).collect();
+        let open: Vec<usize> = (0..pattern.relationships.len()).collect();
+        let unknown = unknown_slots(pattern, &known, &open);
+        let mut conditions = conditions(pattern, order.slot, order.name, &unknown);
+        conditions.retain(|condition| condition.operator != Operator::In);
+        // Without a condition, the nodes that the index does not list are the last ones, or
+        // the first in descending order.
+        let has_all = !conditions.is_empty() || self.graph.lists_all(index)?;
+        if order.descending && !has_all {
+            return Ok(InOrder::No);
+        }
+        let mut ranges: Vec<KeyRange> = if conditions.is_empty() {
+            sorted_keys().collect()
+        } else if let Some((ranges, _)) = self.key_ranges(pattern, &conditions, &mut row) {
+            ranges
+        } else {
+            return Ok(InOrder::No);
+        };
+        if order.descending {
+            ranges.reverse();
+        }
+
+        let given = Some((first, index.label));
+        let route = self.kept_route(order.address, || self.find_route(pattern, given))?;
+        if route.is_none() {
+            return Ok(InOrder::Empty);
+        }
+        Ok(InOrder::Search(Box::new(SearchInOrder {
+            index,
+            ranges,
+            has_all,
+            left,
+            row,
+            route,
+        })))
     }
 
     /// The index for a property of a node.
@@ -344,7 +533,7 @@ impl Engine<'_> {
     }
 
     /// The route for a pattern, or `None` if the graph has none of its labels.
-    fn route(&self, pattern: &Pattern) -> Result<Arc<Option<Route>>> {
+    pub(crate) fn route(&self, pattern: &Pattern) -> Result<Arc<Option<Route>>> {
         let address = std::ptr::from_ref(pattern).addr();
         self.kept_route(address, || self.find_route(pattern, None))
     }
@@ -419,6 +608,7 @@ impl Engine<'_> {
         let reached: Vec<_> = bound.map(|node| (node, labels[node].clone())).collect();
         moves.push(Move {
             go: Go::Stay,
+            estimate: None,
             reached,
             tests: Vec::new(),
             is_sought: false,
@@ -469,6 +659,7 @@ impl Engine<'_> {
                 };
                 moves.push(Move {
                     go,
+                    estimate: None,
                     reached,
                     tests: Vec::new(),
                     is_sought: false,
@@ -496,6 +687,7 @@ impl Engine<'_> {
                 let reached = vec![(node, others.filter(|l| Some(*l) != given).collect())];
                 moves.push(Move {
                     go,
+                    estimate: Some(cost),
                     reached,
                     tests: Vec::new(),
                     is_sought: false,
@@ -912,6 +1104,8 @@ struct Search<'a, 't> {
     counter: Option<Counter<'a, 't>>,
     /// Whether `found` can take many nodes at once.
     takes_nodes: bool,
+    /// See [`Engine::tally`].
+    tally: Option<Vec<u64>>,
     found: &'a mut dyn FnMut(&mut Row, Found<'_>) -> Result<bool>,
 }
 
@@ -952,6 +1146,7 @@ impl<'a, 't> Search<'a, 't> {
                     if nodes.is_empty() {
                         return Ok(true);
                     }
+                    self.count_found(nodes.len() as u64);
                     if !(self.found)(
                         &mut self.row,
                         Found::Nodes(self.pattern.nodes[*node].slot, &nodes),
@@ -1019,11 +1214,20 @@ impl<'a, 't> Search<'a, 't> {
         engine.graph.batches(label, &mut |ids| {
             if takes_nodes {
                 engine.graph.watch.tick()?;
+                self.count_found(ids.len() as u64);
                 (self.found)(&mut self.row, Found::Nodes(slot, ids))
             } else {
                 self.visit(at, node, ids.iter().copied().map(Ok), false)
             }
         })
+    }
+
+    /// Counts rows that the last move finds without arriving.
+    fn count_found(&mut self, rows: u64) {
+        if let Some([.., last, end]) = self.tally.as_deref_mut() {
+            *last += rows;
+            *end += rows;
+        }
     }
 
     /// Whether the nodes that this move finds can go to a group without a row for each.
@@ -1051,13 +1255,16 @@ impl<'a, 't> Search<'a, 't> {
             }
         }
         let (row, found) = (&mut self.row, &mut self.found);
+        let mut total = 0;
         let times = counter.run(&mut |slot, nodes| {
+            total += nodes.len() as u64;
             // A group never has enough.
             found(row, Found::Nodes(slot, nodes)).map(|_| ())
         })?;
+        self.count_found(total + times);
         match times {
             0 => Ok(true),
-            times => found(row, Found::Times(times)),
+            times => (self.found)(&mut self.row, Found::Times(times)),
         }
     }
 
@@ -1082,6 +1289,9 @@ impl<'a, 't> Search<'a, 't> {
             }
         }
         if is_tested || self.passes(&step.tests)? {
+            if let Some(tally) = &mut self.tally {
+                tally[at] += 1;
+            }
             self.go(at + 1)
         } else {
             Ok(true)
@@ -1122,6 +1332,9 @@ impl<'a, 't> Search<'a, 't> {
             self.row[slot] = Value::Path(Box::new(value));
         }
         if self.passes(&self.route.last_tests)? {
+            if let Some([.., end]) = self.tally.as_deref_mut() {
+                *end += 1;
+            }
             (self.found)(&mut self.row, Found::Row)
         } else {
             Ok(true)

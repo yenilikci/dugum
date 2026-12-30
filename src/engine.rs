@@ -9,8 +9,9 @@ use crate::codec::{Properties, RelationshipRecord};
 use crate::dense::QuickMap;
 use crate::error::{Error, ErrorKind, Result, failed};
 use crate::eval::{deleted, wrong_type};
-use crate::matcher::{ByProperty, Found, is_count, is_known};
-use crate::plan::{Aggregate, AggregateKind, Change, Expr, Pattern, Plan, Step};
+use crate::explain::Trace;
+use crate::matcher::{ByProperty, Found, InOrder, is_count, is_known};
+use crate::plan::{Aggregate, AggregateKind, Change, Expr, Mode, Pattern, Plan, Step};
 use crate::procedure::Procedure;
 use crate::store::{Direction, Graph};
 use crate::value::{Key, Value};
@@ -27,6 +28,8 @@ pub(crate) struct Engine<'t> {
     /// Routes that were already found, by the address of their pattern.
     /// The number of the plan that it runs.
     pub(crate) plan: u64,
+    /// What happened so far, only for `EXPLAIN` and `PROFILE`.
+    pub(crate) trace: Option<Trace>,
     deleted_nodes: HashSet<u64>,
     /// The types of deleted relationships, which a query can still ask for.
     deleted_kinds: HashMap<u64, String>,
@@ -44,6 +47,8 @@ enum Stage<'p> {
     Cut(usize),
     Call(&'p Procedure, &'p [Expr], &'p [usize]),
     Group(Groups<'p>),
+    /// Counts the rows that come out of this step, for `PROFILE`.
+    Count(&'p Step, usize),
     Rows(Vec<Row>),
 }
 
@@ -93,6 +98,7 @@ impl<'t> Engine<'t> {
             now: OnceCell::new(),
             began,
             plan,
+            trace: None,
             deleted_nodes: HashSet::new(),
             deleted_kinds: HashMap::new(),
         }
@@ -108,8 +114,29 @@ impl<'t> Engine<'t> {
         self.began.unwrap_or_else(|| self.now())
     }
 
-    /// Runs the whole plan and stores its changes in the transaction.
+    /// Runs the whole plan and stores its changes in the transaction, or shows its steps.
     pub(crate) fn run(mut self, plan: &Plan) -> Result<Vec<Row>> {
+        if plan.mode != Mode::Run {
+            self.trace = Some(Trace::default());
+        }
+        let mut rows = Vec::new();
+        if plan.mode == Mode::Explain {
+            for steps in &plan.parts {
+                self.trace_order(steps)?;
+            }
+        } else {
+            rows = self.run_all(plan)?;
+        }
+        if plan.mode != Mode::Run {
+            rows = self.describe(plan)?;
+        }
+        if plan.writes {
+            self.graph.finish()?;
+        }
+        Ok(rows)
+    }
+
+    fn run_all(&mut self, plan: &Plan) -> Result<Vec<Row>> {
         let mut rows = Vec::new();
         for steps in &plan.parts {
             rows.extend(self.part(steps)?);
@@ -121,6 +148,9 @@ impl<'t> Engine<'t> {
         if plan.distinct {
             let mut seen = BTreeSet::new();
             rows.retain(|row| seen.insert(Key(row.clone())));
+            if let Some(trace) = &self.trace {
+                trace.add(plan, rows.len());
+            }
         }
         for value in rows.iter_mut().flatten() {
             self.graph.watch.tick()?;
@@ -134,7 +164,6 @@ impl<'t> Engine<'t> {
                     return Err(failed(kind, "DeleteConnectedNode", message));
                 }
             }
-            self.graph.finish()?;
         }
         Ok(rows)
     }
@@ -147,6 +176,9 @@ impl<'t> Engine<'t> {
                 return Ok(rows);
             };
             self.change(step, &mut rows)?;
+            if let Some(trace) = &self.trace {
+                trace.add(step, rows.len());
+            }
             // The change can have added labels and types that a route takes for missing.
             self.graph.forget_routes();
             steps = rest;
@@ -161,46 +193,9 @@ impl<'t> Engine<'t> {
         mut rows: Vec<Row>,
     ) -> Result<(Vec<Row>, &'p [Step])> {
         loop {
-            let mut stages = Vec::new();
-            let stop = loop {
-                let Some((step, rest)) = steps.split_first() else {
-                    break Stop::Here;
-                };
-                stages.push(match step {
-                    Step::Match { pattern, optional } => Stage::Match(pattern, *optional),
-                    Step::Unwind(list) => Stage::Unwind(list),
-                    Step::Project { exprs, append } => Stage::Project(exprs, *append),
-                    Step::Distinct => Stage::Distinct(BTreeSet::new()),
-                    Step::Skip(count) => Stage::Skip(self.row_count(count)?),
-                    Step::Limit(count) => Stage::Limit(self.row_count(count)?),
-                    Step::Filter(test) => Stage::Filter(test),
-                    Step::Cut(count) => Stage::Cut(*count),
-                    Step::Call {
-                        procedure,
-                        arguments,
-                        results,
-                    } => Stage::Call(procedure, arguments, results),
-                    Step::Sort(keys) => {
-                        steps = rest;
-                        break Stop::Sort(keys);
-                    }
-                    Step::Group { keys, aggregates } => {
-                        steps = rest;
-                        stages.push(Stage::Group(Groups::new(keys, aggregates)));
-                        break Stop::Group;
-                    }
-                    Step::Create(_)
-                    | Step::Merge { .. }
-                    | Step::Change(_)
-                    | Step::Delete { .. } => {
-                        break Stop::Here;
-                    }
-                });
-                steps = rest;
-            };
-            if !matches!(stop, Stop::Group) {
-                stages.push(Stage::Rows(Vec::new()));
-            }
+            let all = steps;
+            let (mut stages, stop);
+            (stages, stop, steps) = self.stages(steps)?;
             if let (Stop::Sort(keys), [row]) = (&stop, &rows[..])
                 && self.read_in_order(&mut stages, row, keys, steps)?
             {
@@ -216,12 +211,87 @@ impl<'t> Engine<'t> {
                 Some(Stage::Group(groups)) => groups.finish()?,
                 _ => Vec::new(),
             };
+            if let Some(trace) = &self.trace {
+                for stage in &stages {
+                    if let Stage::Count(step, rows) = stage {
+                        trace.add(*step, *rows);
+                    }
+                }
+                if !matches!(stop, Stop::Here) {
+                    // The sort or the group is the last of the steps that are done.
+                    trace.add(&all[all.len() - steps.len() - 1], rows.len());
+                }
+            }
             match stop {
                 Stop::Here => return Ok((rows, steps)),
                 Stop::Group => {}
                 Stop::Sort(keys) => rows = self.sort(rows, keys)?,
             }
         }
+    }
+
+    /// The stages for the steps up to the first one that needs all rows or changes the
+    /// graph. Returns also the steps after it.
+    fn stages<'p>(&self, mut steps: &'p [Step]) -> Result<(Vec<Stage<'p>>, Stop<'p>, &'p [Step])> {
+        let mut stages = Vec::new();
+        let stop = loop {
+            let Some((step, rest)) = steps.split_first() else {
+                break Stop::Here;
+            };
+            stages.push(match step {
+                Step::Match { pattern, optional } => Stage::Match(pattern, *optional),
+                Step::Unwind(list) => Stage::Unwind(list),
+                Step::Project { exprs, append } => Stage::Project(exprs, *append),
+                Step::Distinct => Stage::Distinct(BTreeSet::new()),
+                Step::Skip(count) => Stage::Skip(self.row_count(count)?),
+                Step::Limit(count) => Stage::Limit(self.row_count(count)?),
+                Step::Filter(test) => Stage::Filter(test),
+                Step::Cut(count) => Stage::Cut(*count),
+                Step::Call {
+                    procedure,
+                    arguments,
+                    results,
+                } => Stage::Call(procedure, arguments, results),
+                Step::Sort(keys) => {
+                    steps = rest;
+                    break Stop::Sort(keys);
+                }
+                Step::Group { keys, aggregates } => {
+                    steps = rest;
+                    stages.push(Stage::Group(Groups::new(keys, aggregates)));
+                    break Stop::Group;
+                }
+                Step::Create(_) | Step::Merge { .. } | Step::Change(_) | Step::Delete { .. } => {
+                    break Stop::Here;
+                }
+            });
+            // The others keep the number of rows, or count it on their own.
+            let is_counted = !matches!(
+                step,
+                Step::Match { .. } | Step::Project { .. } | Step::Cut(_)
+            );
+            if is_counted && self.trace.is_some() {
+                stages.push(Stage::Count(step, 0));
+            }
+            steps = rest;
+        };
+        if !matches!(stop, Stop::Group) {
+            stages.push(Stage::Rows(Vec::new()));
+        }
+        Ok((stages, stop, steps))
+    }
+
+    /// Finds out whether `EXPLAIN` has to show a search in the order of an index. Only the
+    /// first search is sure to begin with a single row.
+    fn trace_order(&self, steps: &[Step]) -> Result<()> {
+        let (stages, stop, rest) = self.stages(steps)?;
+        if let Stop::Sort(keys) = stop
+            && let Some((pattern, order, most)) = self.order_of(&stages, keys, rest)?
+            && let InOrder::Search(search) = self.in_order(pattern, &Row::new(), &order, most)?
+        {
+            self.trace_search(pattern, &search.route, Some(&order), &[])?;
+        }
+        Ok(())
     }
 
     /// Fills the last stage with the rows that can be among the first ones after the sort,
@@ -233,28 +303,11 @@ impl<'t> Engine<'t> {
         keys: &'p [(Expr, bool)],
         steps: &[Step],
     ) -> Result<bool> {
-        let [Stage::Match(pattern, false), rest @ ..] = stages else {
+        let Some((pattern, order, most)) = self.order_of(stages, keys, steps)? else {
             return Ok(false);
         };
-        let [between @ .., Stage::Project(columns, true), Stage::Rows(_)] = &rest[..] else {
+        let [_, rest @ ..] = stages else {
             return Ok(false);
-        };
-        let mut width = pattern.width;
-        for stage in between {
-            let Stage::Match(pattern, _) = stage else {
-                return Ok(false);
-            };
-            width = pattern.width;
-        }
-        let Some(order) = ByProperty::new(keys, width, columns) else {
-            return Ok(false);
-        };
-        let most = match steps {
-            [Step::Limit(limit), ..] => self.row_count(limit)?,
-            [Step::Skip(skip), Step::Limit(limit), ..] => {
-                self.row_count(skip)?.saturating_add(self.row_count(limit)?)
-            }
-            _ => return Ok(false),
         };
         let is_found = self.matches_in_order(pattern, row, &order, most, &mut |row| {
             self.push(rest, pattern.copy(row))?;
@@ -267,6 +320,43 @@ impl<'t> Engine<'t> {
             rows.clear();
         }
         Ok(is_found)
+    }
+
+    /// The search that can go in the order of an index, if nothing but its first rows after
+    /// the sort are needed: its pattern, the order and the number of rows.
+    fn order_of<'p>(
+        &self,
+        stages: &[Stage<'p>],
+        keys: &'p [(Expr, bool)],
+        steps: &[Step],
+    ) -> Result<Option<(&'p Pattern, ByProperty<'p>, u64)>> {
+        let [
+            Stage::Match(first, false),
+            between @ ..,
+            Stage::Project(columns, true),
+            Stage::Rows(_),
+        ] = stages
+        else {
+            return Ok(None);
+        };
+        let mut width = first.width;
+        for stage in between {
+            let Stage::Match(pattern, _) = stage else {
+                return Ok(None);
+            };
+            width = pattern.width;
+        }
+        let Some(order) = ByProperty::new(keys, width, columns) else {
+            return Ok(None);
+        };
+        let most = match steps {
+            [Step::Limit(limit), ..] => self.row_count(limit)?,
+            [Step::Skip(skip), Step::Limit(limit), ..] => {
+                self.row_count(skip)?.saturating_add(self.row_count(limit)?)
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some((first, order, most)))
     }
 
     /// Sends a row through the stages. Returns false when they need no more rows.
@@ -309,6 +399,9 @@ impl<'t> Engine<'t> {
                 })?;
                 match spare {
                     Some(mut row) if empty => {
+                        if let Some(trace) = &self.trace {
+                            trace.add(*pattern, 1);
+                        }
                         row.resize(pattern.width, Value::Null);
                         self.push(rest, row)
                     }
@@ -393,6 +486,10 @@ impl<'t> Engine<'t> {
                 Ok(true)
             }
             Stage::Group(groups) => groups.add(self, &mut row, 1).map(|()| true),
+            Stage::Count(_, rows) => {
+                *rows += 1;
+                self.push_counted(rest, row)
+            }
             Stage::Rows(rows) => {
                 rows.push(row);
                 self.graph.watch.keep(rows.len())?;
@@ -401,7 +498,15 @@ impl<'t> Engine<'t> {
         }
     }
 
-    fn row_count(&self, count: &Expr) -> Result<u64> {
+    /// The same after a [`Stage::Count`]. One more call inside of [`Self::push`] would make
+    /// queries that count nothing up to 10% slower.
+    #[cold]
+    #[inline(never)]
+    fn push_counted(&self, rest: &mut [Stage<'_>], row: Row) -> Result<bool> {
+        self.push(rest, row)
+    }
+
+    pub(crate) fn row_count(&self, count: &Expr) -> Result<u64> {
         let wrong = |code, message: &str| failed(ErrorKind::Syntax, code, message);
         match self.eval(count, &mut Row::new())? {
             Value::Integer(count) => u64::try_from(count).map_err(|_| {

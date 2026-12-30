@@ -8,6 +8,8 @@ pub(crate) enum Statement {
     Query(Query),
     ChangeIndex(IndexChange),
     ShowIndexes,
+    /// Shows the steps of a query, and runs it first if the flag is true.
+    Explain(Query, bool),
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -2694,6 +2694,196 @@ fn a_query_stops_when_it_keeps_too_many_rows() {
     assert_eq!(answer.unwrap().rows, [[Value::from(5050)]]);
 }
 
+/// The steps that `EXPLAIN` or `PROFILE` show, each with its numbers: `-1` for none.
+fn steps(database: &Database, query: &str) -> Vec<(String, Vec<i64>)> {
+    let answer = database
+        .run(query)
+        .unwrap_or_else(|error| panic!("{query}: {error}"));
+    let columns = ["step", "estimate", "rows"];
+    let runs = query.starts_with("PROFILE");
+    assert_eq!(answer.columns, columns[..if runs { 3 } else { 2 }]);
+    let number = |value: &Value| match value {
+        Value::Integer(number) => *number,
+        _ => -1,
+    };
+    let rows = answer.rows.iter().map(|row| match &row[0] {
+        Value::String(text) => (text.clone(), row[1..].iter().map(number).collect()),
+        other => panic!("{other}"),
+    });
+    rows.collect()
+}
+
+/// 100 people in a ring, where each also knows the next but one.
+fn ring() -> Database {
+    let database = Database::in_memory().unwrap();
+    for query in [
+        "UNWIND range(0, 99) AS i CREATE (:Person {id: i, age: i % 10})",
+        "MATCH (a:Person), (b:Person) WHERE (b.id - a.id + 100) % 100 IN [1, 2]
+         CREATE (a)-[:KNOWS]->(b)",
+    ] {
+        database.run(query).unwrap();
+    }
+    database
+}
+
+#[test]
+fn explain_shows_whether_an_index_is_used() {
+    let database = ring();
+    let query = "MATCH (p:Person {id: 7})-[k:KNOWS]->(f) RETURN f.id";
+    let first = |query: &str| steps(&database, &format!("EXPLAIN {query}")).remove(0);
+    let is = |text: &str, estimate| (text.to_owned(), vec![estimate]);
+    let scan = is("Read every (p:Person), test 1 condition", 100);
+    assert_eq!(first(query), scan);
+    let expected = [
+        scan,
+        is("Follow (p)-[k:KNOWS]->(f)", -1),
+        is("Compute 1 value", -1),
+    ];
+    assert_eq!(steps(&database, &format!("explain {query};")), expected);
+
+    for index in [
+        "CREATE CONSTRAINT FOR (p:Person) REQUIRE (p.id) IS UNIQUE",
+        "CREATE INDEX FOR (p:Person) ON (p.age)",
+    ] {
+        database.run(index).unwrap();
+    }
+    for (query, text, estimate) in [
+        (query, "Look up (p:Person) by id in its index", 1),
+        (
+            "MATCH (p:Person) WHERE p.id IN [1, 2, 3] RETURN p",
+            "Look up (p:Person) by a list of id in its index",
+            3,
+        ),
+        (
+            "MATCH (p:Person) WHERE 2 < p.age <= 4 AND p.id <> 3 RETURN p",
+            "Look up (p:Person) by a range of age in its index, test 1 condition",
+            33,
+        ),
+        (
+            "MATCH (p:Person) RETURN p.id ORDER BY p.age DESC LIMIT 3",
+            "Read (p:Person) in the order of the index on age, backwards",
+            -1,
+        ),
+        // Without a limit it has to read all of them anyway.
+        (
+            "MATCH (p:Person) RETURN p.id ORDER BY p.age",
+            "Read every (p:Person)",
+            100,
+        ),
+        (
+            "MATCH (p:Nobody) RETURN p",
+            "Find nothing, as no node has one of the labels",
+            0,
+        ),
+        // It starts at the end that has fewer nodes.
+        (
+            "MATCH (a)<-[:KNOWS]-({x: 1})<-[:KNOWS*2..]-(c:Person {id: 3}) RETURN a",
+            "Look up (c:Person) by id in its index",
+            1,
+        ),
+    ] {
+        assert_eq!(first(query), is(text, estimate), "{query}");
+    }
+}
+
+#[test]
+fn explain_changes_nothing_and_profile_does() {
+    let database = ring();
+    let count = || ask(&database, "MATCH (n) RETURN count(n)");
+    let merge = "UNWIND [99, 100, 101] AS i MERGE (p:Person {id: i})";
+    let texts = |query: &str| -> Vec<String> {
+        let steps = steps(&database, query).into_iter();
+        steps.map(|(text, _)| text).collect()
+    };
+    let expected = [
+        "Make a row for each item of a list",
+        "Read every (p:Person), test 1 condition",
+        "Create (p:Person) if nothing was found",
+    ];
+    assert_eq!(texts(&format!("EXPLAIN {merge}")), expected);
+    assert_eq!(count(), 100.into());
+    let is = |text: &str, rows| (text.to_owned(), rows);
+    assert_eq!(
+        steps(&database, &format!("PROFILE {merge}")),
+        [
+            is(expected[0], vec![-1, 3]),
+            is(expected[1], vec![100, 1]),
+            is(expected[2], vec![-1, 3]),
+        ]
+    );
+    assert_eq!(count(), 102.into());
+
+    // In a transaction, it sees what was changed before.
+    let mut transaction = database.begin().unwrap();
+    transaction.run("CREATE (:New)").unwrap();
+    let answer = transaction.run("PROFILE MATCH (n:New) DELETE n").unwrap();
+    assert_eq!(answer.rows[0][2], 1.into());
+    drop(transaction);
+    assert_eq!(count(), 102.into());
+
+    // The mistakes are those of the query.
+    let code = |query: &str| refusal(&database, query).1;
+    assert_eq!(code("EXPLAIN MATCH (n) RETURN x"), "UndefinedVariable");
+    assert_eq!(code("EXPLAIN RETURN $x"), "MissingParameter");
+    assert_eq!(code("PROFILE RETURN 1 / 0"), "DivisionByZero");
+    assert_eq!(code("EXPLAIN SHOW INDEXES"), "UnexpectedSyntax");
+}
+
+#[test]
+fn profile_counts_the_rows_after_each_step() {
+    let database = ring();
+    let rows = |query: &str| -> Vec<i64> {
+        let steps = steps(&database, &format!("PROFILE {query}")).into_iter();
+        steps.map(|(_, numbers)| numbers[1]).collect()
+    };
+    for (query, expected) in [
+        // 10 people of age 3, 2 friends each, of whom one has the age 4.
+        (
+            "MATCH (a:Person {age: 3})-[:KNOWS]->(b)-[:KNOWS]->(c) WHERE b.age = 4 RETURN c",
+            &[10, 10, 20, 20][..],
+        ),
+        // What is only counted has no rows on the way.
+        (
+            "MATCH (a:Person)-[:KNOWS]->(b)-[:KNOWS]->(c) RETURN count(*)",
+            &[100, -1, 400, 1, 1],
+        ),
+        ("MATCH (a:Person) RETURN count(a)", &[100, 1, 1]),
+        (
+            "MATCH (a:Person)-[:KNOWS]->(b) RETURN b.age, count(*)",
+            &[100, 200, 10, 10],
+        ),
+        (
+            "MATCH (a:Person) WHERE a.id < 5 OPTIONAL MATCH (a)-[:KNOWS]->(b {id: 3}) RETURN b",
+            &[5, 2, 5, 5],
+        ),
+        (
+            "UNWIND [1, 1, 2, 3] AS i WITH DISTINCT i WHERE i > 1 RETURN i SKIP 1 LIMIT 5",
+            &[4, 4, 3, 2, 2, 1, 1],
+        ),
+        (
+            "MATCH p = ({id: 1})-[:KNOWS*1..2]->() WHERE length(p) = 2 RETURN p",
+            &[1, 6, 4, 4],
+        ),
+        ("RETURN 1 AS x UNION ALL RETURN 1 AS x", &[1, -1, 1, 2]),
+        ("RETURN 1 AS x UNION RETURN 1 AS x", &[1, -1, 1, 1]),
+        // The second search never starts.
+        (
+            "MATCH (a:Person {id: -1}) MATCH (b:Person) RETURN b",
+            &[0, 0, 0],
+        ),
+    ] {
+        assert_eq!(rows(query), expected, "{query}");
+    }
+
+    // With an index it stops early, or finds out that it is of no use.
+    let index = "CREATE INDEX FOR (p:Person) ON (p.id)";
+    database.run(index).unwrap();
+    let query = "MATCH (p:Person) RETURN p.id ORDER BY p.id LIMIT 3";
+    assert_eq!(rows(query), [3, 3, 3, 3]);
+    let query = "MATCH (p:Person) WHERE p.age = 9 RETURN p.id ORDER BY p.id LIMIT 3";
+    assert_eq!(rows(query), [10, 10, 10, 3]);
+}
+
 #[cfg(feature = "cli")]
 #[test]
 fn the_program_makes_backups() {

@@ -35,6 +35,7 @@ mod dense;
 mod engine;
 mod error;
 mod eval;
+mod explain;
 mod functions;
 mod lexer;
 mod limits;

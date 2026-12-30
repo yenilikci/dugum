@@ -119,7 +119,7 @@ async function ask(query, parameters = "", nodes = null) {
 
 const TOKENS = /(\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$))|('(?:\\[\s\S]|[^'\\])*(?:'|$)|"(?:\\[\s\S]|[^"\\])*(?:"|$))|(`[^`]*(?:`|$))|(\$\w+)|(\b\d[\w.]*)|(:[A-Za-z_]\w*)|([A-Za-z_]\w*)|(;)/g;
 const KINDS = [null, "note", "text", "name", "parameter", "number", "name", "word", "end"];
-const KEYWORDS = "ALL AND ANY AS ASC BY CALL CASE CONSTRAINT CONTAINS CREATE DELETE DESC DETACH DISTINCT DROP ELSE END ENDS EXISTS FALSE FOR IF IN INDEX INDEXES IS LIMIT MATCH MERGE NONE NOT NULL ON OPTIONAL OR ORDER REMOVE REQUIRE RETURN SET SHOW SINGLE SKIP STARTS THEN TRUE UNION UNIQUE UNWIND WHEN WHERE WITH XOR YIELD".split(" ");
+const KEYWORDS = "ALL AND ANY AS ASC BY CALL CASE CONSTRAINT CONTAINS CREATE DELETE DESC DETACH DISTINCT DROP ELSE END ENDS EXISTS EXPLAIN FALSE FOR IF IN INDEX INDEXES IS LIMIT MATCH MERGE NONE NOT NULL ON OPTIONAL OR ORDER PROFILE REMOVE REQUIRE RETURN SET SHOW SINGLE SKIP STARTS THEN TRUE UNION UNIQUE UNWIND WHEN WHERE WITH XOR YIELD".split(" ");
 const FUNCTIONS = "abs acos asin atan avg ceil coalesce collect cos cot count date datetime datetime.fromEpoch datetime.fromEpochMillis degrees duration duration.between duration.inDays duration.inMonths duration.inSeconds e endNode exp floor head id keys labels last left length localdatetime localtime log lTrim max min nodes percentileCont percentileDisc pi properties radians rand range relationships replace reverse right round rTrim sign sin size split sqrt startNode stDev stDevP substring sum tail tan time toBoolean toFloat toInteger toLower toString toUpper trim type".split(" ");
 const IS_KEYWORD = new Set(KEYWORDS);
 

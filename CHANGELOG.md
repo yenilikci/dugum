@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- `EXPLAIN` shows the steps of a query and whether it uses an index, and `PROFILE` also how many rows each step left.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
