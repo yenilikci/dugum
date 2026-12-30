@@ -214,7 +214,8 @@ function setQuery(text) {
 
 // Suggestions
 
-const schema = { labels: [], types: [], indexes: [], names: new Set(), nodes: 0 };
+/** `nodes` and `links`, the numbers of both, are null until they are counted. The notes are for lists with nothing in them. */
+const schema = { labels: [], types: [], indexes: [], names: new Set(), nodes: null, links: null, notes: { labels: "Counting…", types: "Counting…" } };
 let hints = [];
 let hintAt = 0;
 
@@ -746,13 +747,15 @@ const graph = {
     this.opening.delete(key);
     if (found.error) return this.showNote(found.error);
     const others = found.nodes.filter((other) => !this.nodes.has(`n${other.id}`));
-    this.add(others.slice(0, mostNodes() - this.nodes.size), found.relationships, from);
+    const room = Math.max(0, mostNodes() - this.nodes.size);
+    this.add(others.slice(0, room), found.relationships, from);
     const near = found.nodes.map((other) => `n${other.id}`).filter((other) => this.nodes.has(other));
     if (near.length) this.opened.set(key, near);
     for (const other of found.nodes) this.hidden.delete(`n${other.id}`);
     const total = Number(all.rows?.[0]?.[0][1] ?? 0);
     await this.connect(true);
-    if (total > mostExpanded()) this.showNote(`${captionOf(from.node)} has ${plural(total, "relationship")}. The first ${mostExpanded()} are here.`);
+    if (others.length > room) this.showNote(`The graph shows up to ${mostNodes().toLocaleString("en")} nodes, so ${plural(others.length - room, "neighbor")} did not fit. “Query this node” shows them.`);
+    else if (total > mostExpanded()) this.showNote(`${captionOf(from.node)} has ${plural(total, "relationship")}. The first ${mostExpanded()} are here.`);
     else if (!total) this.showNote(`${captionOf(from.node)} has no relationships.`);
     showDetails();
   },
@@ -1720,23 +1723,35 @@ let schemaTurn = 0;
 
 async function loadSchema() {
   const turn = ++schemaTurn;
-  const [labels, types, indexes, all] = await Promise.all([
-    ask("MATCH (n) UNWIND labels(n) AS label RETURN label, count(*) AS count ORDER BY count DESC, label"),
-    ask("MATCH ()-[r]->() RETURN type(r) AS type, count(*) AS count ORDER BY count DESC, type"),
-    ask("SHOW INDEXES"),
-    ask("MATCH (n) RETURN count(n)"),
-  ]);
-  if (turn !== schemaTurn) return;
   const old = new Map([...schema.labels, ...schema.types].map((item) => [item.name, item]));
-  const read = (result) => (result.rows ?? []).map(([name, count]) => ({ name: name[1], count: Number(count[1]), names: old.get(name[1])?.names ?? [], isOpen: old.get(name[1])?.isOpen }));
-  schema.error = [labels, types].find((result) => result.error)?.error;
-  schema.labels = read(labels);
-  schema.types = read(types);
-  schema.nodes = Number(all.rows?.[0]?.[0][1] ?? 0);
-  schema.indexes = (indexes.rows ?? []).map((row) => row.map((cell) => cell[1]));
-  showSchema();
-  graph.styled();
-  if (!answer) showWelcome();
+  const kinds = (rows) => rows.map(([name, count]) => ({ name: name[1], count: Number(count[1]), names: old.get(name[1])?.names ?? [], isOpen: old.get(name[1])?.isOpen }));
+  const draw = () => {
+    showSchema();
+    graph.styled();
+    if (!answer) showWelcome();
+  };
+  // A large graph takes a while to count, so what is there first does not wait for the rest.
+  let isSlow = false;
+  const load = async (part, query, read, none) => {
+    const { rows, error } = await ask(query);
+    if (turn !== schemaTurn) return;
+    if (!error) schema[part] = read(rows);
+    if (!error && part === "types") schema.links = schema.types.reduce((sum, item) => sum + item.count, 0);
+    schema.notes[part] = error ? `Could not count them: ${error}.` : none;
+    if (isSlow) draw();
+  };
+  const all = Promise.all([
+    load("labels", "MATCH (n) UNWIND labels(n) AS label RETURN label, count(*) AS count ORDER BY count DESC, label", kinds, "No node has a label yet."),
+    load("types", "MATCH ()-[r]->() RETURN type(r) AS type, count(*) AS count ORDER BY count DESC, type", kinds, "There are none yet."),
+    load("indexes", "SHOW INDEXES", (rows) => rows.map((row) => row.map((cell) => cell[1]))),
+    load("nodes", "MATCH (n) RETURN count(n)", (rows) => Number(rows[0][0][1])),
+  ]);
+  await Promise.race([all, new Promise((done) => setTimeout(done, 150))]);
+  if (turn !== schemaTurn) return;
+  isSlow = true;
+  draw();
+  await all;
+  if (turn !== schemaTurn) return;
   // The names of properties come from a few nodes of each kind, so that this stays quick.
   const names = async (item, pattern) => {
     const found = await ask(`MATCH ${pattern} WITH x LIMIT 200 UNWIND keys(x) AS name RETURN DISTINCT name ORDER BY name`);
@@ -1778,16 +1793,17 @@ function showSchema() {
     return make("li", { className: "kind" }, make("div", { className: "row" }, open, go), more);
   }));
   const parts = [];
-  if (schema.error) parts.push(make("p", {}, `Could not count everything: ${schema.error}.`));
-  parts.push(make("h2", {}, "Labels"), schema.labels.length ? list(schema.labels, true) : make("p", {}, "No node has a label yet."));
-  parts.push(make("h2", {}, "Relationships"), schema.types.length ? list(schema.types, false) : make("p", {}, "There are none yet."));
+  parts.push(make("h2", {}, "Labels"), schema.labels.length ? list(schema.labels, true) : make("p", {}, schema.notes.labels));
+  parts.push(make("h2", {}, "Relationships"), schema.types.length ? list(schema.types, false) : make("p", {}, schema.notes.types));
   if (schema.indexes.length) parts.push(make("h2", {}, "Indexes"), make("ul", { className: "indexes" }, ...schema.indexes.map(([label, property, unique]) => make("li", {}, dot(label), make("span", { className: "label" }, `${label}.${property}`), unique === "true" ? make("span", { className: "count" }, "unique") : ""))));
-  const links = schema.types.reduce((sum, item) => sum + item.count, 0);
   const total = (count, name, mark) => {
     const word = plural(count, name);
     return make("span", { title: word }, mark, make("b", {}, count.toLocaleString("en", { notation: "compact" })), make("span", { className: "word" }, word.slice(word.indexOf(" "))));
   };
-  $("totals").replaceChildren(total(schema.nodes, "node", dot(null)), total(links, "relationship", cord()));
+  const totals = [];
+  if (schema.nodes !== null) totals.push(total(schema.nodes, "node", dot(null)));
+  if (schema.links !== null) totals.push(total(schema.links, "relationship", cord()));
+  $("totals").replaceChildren(...totals);
   $("data").replaceChildren(...parts);
 }
 
@@ -1859,7 +1875,7 @@ RETURN *`;
 
 function showWelcome() {
   const item = (title, query, act) => make("li", {}, make("button", { type: "button", onclick: act ?? (() => { setQuery(query); run(); }) }, title, make("code", {}, query.length > 90 ? `${query.slice(0, 88)}…` : query)));
-  const isEmpty = !schema.labels.length && !schema.types.length;
+  const isEmpty = schema.nodes === 0;
   const [label, type] = [schema.labels.find(({ name }) => quoted(name)), schema.types.find(({ name }) => quoted(name))];
   const items = [];
   if (isEmpty) items.push(item("Put a small example into the editor", EXAMPLE, () => { setQuery(EXAMPLE); editor.focus(); }));

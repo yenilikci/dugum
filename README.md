@@ -92,7 +92,7 @@ transaction.run("MATCH (p:Person {name: 'Charles'}) SET p.points = p.points + 5"
 transaction.commit()?;
 ```
 
-This is also the fast way to make many small changes, as only the commit waits for the disk.
+This is also the fast way to make many small changes, as only the commit waits for the disk. For millions of relationships, put millions into each transaction: once a graph is larger than the memory, each one touches most of the file.
 
 Pass values from outside as parameters, never as part of the text. `Database::run_within` stops a query that takes too long or keeps too many rows, and `Database::run_until` also when another thread asks for it. `Database::open_read_only` opens a file that nothing may change. `Database::add_procedure` lets queries `CALL` your own Rust code.
 
@@ -137,7 +137,7 @@ With an index on `id`, the first step is `Look up (p:Person) by id in its index`
 - One process can have the file open at a time, or any number of them if all only read. In a process, any number of threads can read while one writes.
 - The file grows in large steps and keeps the space of what was deleted. `--compact` or `Database::compact` gives it back.
 - The result of a query is kept in memory as a whole.
-- An open database keeps some of what it has read in memory: up to about 32 MB of relationships and labels, as much of nodes, and up to 65,536 values that were looked up in an index. Queries that run at the same time do not share it. A query that creates or deletes something, or changes labels, empties it; one that sets a property takes out only that node and what was looked up in an index.
+- An open database keeps some of what it has read in memory: up to about 32 MB of relationships, as much of nodes, 64 MB of labels and numbers of relationships, and up to 65,536 values that were looked up in an index. Queries that run at the same time do not share it. A query that creates or deletes something, or changes labels, empties it; one that sets a property takes out only that node and what was looked up in an index.
 - `reduce` and regular expressions (`=~`) are missing; the TCK does not cover them.
 - Very long queries are refused: at most 1000 clauses that read, and expressions nested 100 deep, or 250 deep in all clauses together. Clauses that only add or change data have no limit.
 - The power cuts are simulated. A disk that says it has saved data when it has not can still lose it.

@@ -2,14 +2,14 @@
 
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use redb::{
     Key, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
-    Table, TableDefinition, TableHandle, WriteTransaction,
+    Table, TableDefinition, TableError, TableHandle, WriteTransaction,
 };
 
 use crate::codec::{KeyRange, NodeRecord, Properties, RelationshipRecord, index_key};
@@ -49,6 +49,8 @@ const OUTGOING: Ends = TableDefinition::new("outgoing");
 const INCOMING: Ends = TableDefinition::new("incoming");
 const LABELS: Labels = TableDefinition::new("labels");
 const LABEL_COUNTS: Counts = TableDefinition::new("label_counts");
+/// Read it with [`stored_types`], as older releases do not keep it up to date.
+const TYPE_COUNTS: Counts = TableDefinition::new("type_counts");
 const INDEXES: Indexes = TableDefinition::new("indexes");
 const INDEX_ENTRIES: Entries = TableDefinition::new("index_entries");
 
@@ -73,6 +75,7 @@ struct WriteTables<'t> {
     links: RefCell<Links<'t>>,
     labels: Table<'t, (u32, u64), ()>,
     label_counts: Table<'t, u32, u64>,
+    type_counts: Table<'t, u32, u64>,
     indexes: Table<'t, (u32, u32), bool>,
     index_entries: Table<'t, EntryKey, ()>,
 }
@@ -107,6 +110,8 @@ impl Links<'_> {
 
 /// The tables as they were at one moment, open to read.
 pub(crate) struct Snapshot {
+    /// For the tables that few queries need.
+    transaction: ReadTransaction,
     tables: ReadTables,
     indexes: Vec<Index>,
 }
@@ -126,7 +131,21 @@ impl Snapshot {
             index_entries: transaction.open_table(INDEX_ENTRIES).map_err(storage)?,
         };
         let indexes = read_indexes(&transaction.open_table(INDEXES).map_err(storage)?)?;
-        Ok(Self { tables, indexes })
+        Ok(Self {
+            transaction,
+            tables,
+            indexes,
+        })
+    }
+
+    /// The number of relationships of each type, if the file has it.
+    fn type_counts(&self) -> Result<Option<BTreeMap<u32, u64>>> {
+        let counts = match self.transaction.open_table(TYPE_COUNTS) {
+            Err(TableError::TableDoesNotExist(_)) => return Ok(None),
+            counts => counts.map_err(storage)?,
+        };
+        let meta = self.transaction.open_table(META).map_err(storage)?;
+        stored_types(&meta, &counts, &self.tables.relationships)
     }
 }
 
@@ -169,11 +188,17 @@ macro_rules! on_links {
     };
 }
 
-/// How many new relationships wait at most until they are stored in [`Links`].
-const MOST_NEW: usize = 1 << 16;
+/// How many new relationships wait at most until they are stored in [`Links`], in 128 MB. In a
+/// graph larger than the cache, each run can touch most of a table, so few long ones are best.
+const MOST_NEW: usize = 1 << 22;
 
-/// How many bytes the relationships and labels that are kept take at most.
+/// How many bytes the relationships that are kept take at most.
 const MOST_KEPT: usize = 32 << 20;
+/// How many bytes the labels and the numbers of relationships take at most. They have little
+/// for each node, but only help if they have all of them, so they get room of their own.
+const MOST_IN_LISTS: usize = 64 << 20;
+/// To read all relationships takes about as long as to look up this part of them.
+const LOOK_UPS: u64 = 16;
 
 /// How many bytes the nodes that are kept take at most. A node counts as this much more
 /// than its record, for its place in the map.
@@ -206,8 +231,13 @@ pub(crate) struct Kept {
     /// The places in `nearby`, by direction and type.
     sides: QuickMap<(Direction, Option<u32>), usize>,
     nearby: Vec<Nearby>,
+    /// How many relationships each node has on a side, by the place of that in `nearby`, or
+    /// how many of them lead to a node with a label.
+    degrees: QuickMap<(usize, Option<u32>), Degrees>,
     /// What counts towards [`MOST_KEPT`].
     size: usize,
+    /// What counts towards [`MOST_IN_LISTS`].
+    list_size: usize,
     /// The nodes with a label, or all nodes.
     labels: QuickMap<Option<u32>, Labelled>,
     /// The records of nodes. A change to a node takes out only that one.
@@ -248,6 +278,14 @@ enum Labelled {
     Bits(Arc<[u64]>, usize),
 }
 
+/// How many relationships each node has.
+enum Degrees {
+    /// How often to look at the relationships of a node before it is cheaper to read all.
+    Ask(u64),
+    /// By the id of the node.
+    Known(Box<[u32]>),
+}
+
 /// The relationships in one direction and of one type, or of all types.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Side {
@@ -278,10 +316,12 @@ impl Hops {
 
 #[cfg(test)]
 impl Kept {
-    /// One that has no room for anything.
-    pub(crate) fn without_room() -> Self {
+    /// One that has no room for anything, or only for lists, as in a large graph.
+    pub(crate) fn without_room(has_lists: bool) -> Self {
         Self {
             size: MOST_KEPT,
+            list_size: if has_lists { 0 } else { MOST_IN_LISTS },
+            full: true,
             node_bytes: MOST_NODE_BYTES,
             ..Self::default()
         }
@@ -328,6 +368,15 @@ impl Kept {
             self.size += size;
         } else {
             self.full = true;
+        }
+        fits
+    }
+
+    /// The same for a list with something for each node.
+    fn has_room_for_list(&mut self, size: usize) -> bool {
+        let fits = self.list_size.saturating_add(size) <= MOST_IN_LISTS;
+        if fits {
+            self.list_size += size;
         }
         fits
     }
@@ -466,6 +515,7 @@ pub(crate) struct Graph<'t> {
     next_node: u64,
     next_relationship: u64,
     label_changes: HashMap<u32, i64>,
+    type_changes: HashMap<u32, i64>,
     pub(crate) indexes: Vec<Index>,
     /// Where a unique index has to be checked before the commit.
     unchecked: BTreeSet<Place>,
@@ -520,7 +570,13 @@ pub(crate) fn prepare(database: &redb::Database) -> Result<()> {
         let meta = transaction.open_table(META).map_err(|_| Error::NotDugum)?;
         let found = meta.get("format").map_err(storage)?.map(|v| v.value());
         match found {
-            Some(FORMAT) => return Ok(()),
+            Some(FORMAT) => {
+                let relationships = transaction.open_table(RELATIONSHIPS).map_err(storage)?;
+                let counts = transaction.open_table(TYPE_COUNTS).map_err(storage)?;
+                if stored_types(&meta, &counts, &relationships)?.is_some() {
+                    return Ok(());
+                }
+            }
             // The missing tables are made below, as for a new file.
             Some(FORMAT_WITHOUT_INDEXES) => {}
             Some(found) if found > FORMAT => {
@@ -532,13 +588,76 @@ pub(crate) fn prepare(database: &redb::Database) -> Result<()> {
             _ => return Err(Error::NotDugum),
         }
     }
-    drop(tables_of(&transaction)?);
-    transaction
-        .open_table(META)
-        .map_err(storage)?
-        .insert("format", FORMAT)
-        .map_err(storage)?;
+    let mut tables = tables_of(&transaction)?;
+    tables.type_counts.retain(|_, _| false).map_err(storage)?;
+    for (kind, count) in count_types(&tables.links.get_mut().outgoing, &Watch::default())? {
+        tables.type_counts.insert(kind, count).map_err(storage)?;
+    }
+    let next = tables.meta.get("next_relationship").map_err(storage)?;
+    let next = next.map_or(0, |v| v.value());
+    tables.meta.insert("counted_until", next).map_err(storage)?;
+    tables.meta.insert("format", FORMAT).map_err(storage)?;
+    drop(tables);
     transaction.commit().map_err(storage)
+}
+
+/// The number of relationships of each type, if they were counted after the last change. Older
+/// releases change relationships without counting them, but each such change can be seen: a
+/// new relationship takes the next id, and without a new one the sum is too high.
+fn stored_types(
+    meta: &impl ReadableTable<&'static str, u64>,
+    counts: &impl ReadableTable<u32, u64>,
+    relationships: &impl ReadableTableMetadata,
+) -> Result<Option<BTreeMap<u32, u64>>> {
+    let read =
+        |name| -> Result<Option<u64>> { Ok(meta.get(name).map_err(storage)?.map(|v| v.value())) };
+    let counts = read_counts(counts)?;
+    let is_right = read("counted_until")? == Some(read("next_relationship")?.unwrap_or(0))
+        && counts
+            .values()
+            .try_fold(0, |sum: u64, count| sum.checked_add(*count))
+            == Some(relationships.len().map_err(storage)?);
+    Ok(is_right.then_some(counts))
+}
+
+fn read_counts(table: &impl ReadableTable<u32, u64>) -> Result<BTreeMap<u32, u64>> {
+    let entries = table.iter().map_err(storage)?;
+    entries
+        .map(|entry| {
+            let (id, count) = entry.map_err(storage)?;
+            Ok((id.value(), count.value()))
+        })
+        .collect()
+}
+
+/// Reads the types of all relationships.
+fn count_types(
+    outgoing: &impl ReadableTable<(u64, u32, u64), u64>,
+    watch: &Watch<'_>,
+) -> Result<BTreeMap<u32, u64>> {
+    let mut counts = BTreeMap::new();
+    for entry in outgoing.iter().map_err(storage)? {
+        watch.tick()?;
+        let (_, kind, _) = entry.map_err(storage)?.0.value();
+        *counts.entry(kind).or_default() += 1;
+    }
+    Ok(counts)
+}
+
+/// Adds the changes to the counts in a table.
+fn change_counts(
+    table: &mut Table<'_, u32, u64>,
+    changes: HashMap<u32, i64>,
+    what: &str,
+) -> Result<()> {
+    for (id, change) in changes {
+        let old = table.get(id).map_err(storage)?.map_or(0, |v| v.value());
+        let new = old
+            .checked_add_signed(change)
+            .ok_or_else(|| Error::Damaged(format!("the count of {what} {id} is wrong")))?;
+        table.insert(id, new).map_err(storage)?;
+    }
+    Ok(())
 }
 
 /// Checks that a file that cannot be changed is one of ours. No release wrote a format before
@@ -565,8 +684,12 @@ pub(crate) fn copy(from: &dyn ReadableDatabase, to: &redb::Database) -> Result<(
         to: &WriteTransaction,
         table: TableDefinition<'static, K, V>,
     ) -> Result<()> {
-        let from = from.open_table(table).map_err(storage)?;
         let mut to = to.open_table(table).map_err(storage)?;
+        let from = match from.open_table(table) {
+            // An older release wrote the file. Opening the copy adds the table.
+            Err(TableError::TableDoesNotExist(_)) => return Ok(()),
+            from => from.map_err(storage)?,
+        };
         for entry in from.iter().map_err(storage)? {
             let (key, value) = entry.map_err(storage)?;
             to.insert(key.value(), value.value()).map_err(storage)?;
@@ -584,6 +707,7 @@ pub(crate) fn copy(from: &dyn ReadableDatabase, to: &redb::Database) -> Result<(
     table(&from, &to, INCOMING)?;
     table(&from, &to, LABELS)?;
     table(&from, &to, LABEL_COUNTS)?;
+    table(&from, &to, TYPE_COUNTS)?;
     table(&from, &to, INDEXES)?;
     table(&from, &to, INDEX_ENTRIES)?;
     to.commit().map_err(storage)
@@ -603,6 +727,7 @@ fn tables_of(transaction: &WriteTransaction) -> Result<WriteTables<'_>> {
         }),
         labels: transaction.open_table(LABELS).map_err(storage)?,
         label_counts: transaction.open_table(LABEL_COUNTS).map_err(storage)?,
+        type_counts: transaction.open_table(TYPE_COUNTS).map_err(storage)?,
         indexes: transaction.open_table(INDEXES).map_err(storage)?,
         index_entries: transaction.open_table(INDEX_ENTRIES).map_err(storage)?,
     })
@@ -684,6 +809,7 @@ impl<'t> Graph<'t> {
             next_node,
             next_relationship,
             label_changes: HashMap::new(),
+            type_changes: HashMap::new(),
             indexes,
             unchecked: BTreeSet::new(),
             watch: Watch::default(),
@@ -697,7 +823,8 @@ impl<'t> Graph<'t> {
             self.check_unique(*label, *property, key, key)?;
         }
         let (node, relationship) = (self.next_node, self.next_relationship);
-        let changes = std::mem::take(&mut self.label_changes);
+        let labels = std::mem::take(&mut self.label_changes);
+        let types = std::mem::take(&mut self.type_changes);
         let tables = self.writable()?;
         tables.links.get_mut().store()?;
         tables.meta.insert("next_node", node).map_err(storage)?;
@@ -705,17 +832,12 @@ impl<'t> Graph<'t> {
             .meta
             .insert("next_relationship", relationship)
             .map_err(storage)?;
-        for (label, change) in changes {
-            let old = tables
-                .label_counts
-                .get(label)
-                .map_err(storage)?
-                .map_or(0, |v| v.value());
-            let new = old
-                .checked_add_signed(change)
-                .ok_or_else(|| Error::Damaged(format!("the count of label {label} is wrong")))?;
-            tables.label_counts.insert(label, new).map_err(storage)?;
-        }
+        change_counts(&mut tables.label_counts, labels, "label")?;
+        change_counts(&mut tables.type_counts, types, "type")?;
+        tables
+            .meta
+            .insert("counted_until", relationship)
+            .map_err(storage)?;
         Ok(())
     }
 
@@ -885,6 +1007,23 @@ impl<'t> Graph<'t> {
         Ok(count.unwrap_or(0).saturating_add_signed(change))
     }
 
+    /// The number of relationships of each type that has some.
+    pub(crate) fn type_counts(&self) -> Result<BTreeMap<u32, u64>> {
+        let mut counts = match &self.tables {
+            Tables::Read(snapshot) => match snapshot.type_counts()? {
+                Some(counts) => counts,
+                None => count_types(&snapshot.tables.outgoing, &self.watch)?,
+            },
+            Tables::Write(tables) => read_counts(&tables.type_counts)?,
+        };
+        for (kind, change) in &self.type_changes {
+            let count = counts.entry(*kind).or_default();
+            *count = count.saturating_add_signed(*change);
+        }
+        counts.retain(|_, count| *count > 0);
+        Ok(counts)
+    }
+
     pub(crate) fn has_label(&self, node: u64, label: u32) -> Result<bool> {
         let kept = &mut *self.kept.borrow_mut();
         if let Entry::Vacant(entry) = kept.labels.entry(Some(label)) {
@@ -898,11 +1037,8 @@ impl<'t> Graph<'t> {
             if *left == 0 {
                 let words =
                     usize::try_from(self.last_with(Some(label))? / 64).unwrap_or(usize::MAX) + 1;
-                if kept.has_room(words.saturating_mul(size_of::<u64>())) {
-                    let mut bits = vec![0; words];
-                    for id in self.scan(Some(label))? {
-                        set_bit(&mut bits, id?);
-                    }
+                if kept.has_room_for_list(words.saturating_mul(size_of::<u64>())) {
+                    let bits = self.read_bits(label, words)?;
                     let count = usize::try_from(self.label_count(label)?).unwrap_or(usize::MAX);
                     let bits = Labelled::Bits(bits.into(), count);
                     kept.labels.insert(Some(label), bits);
@@ -917,6 +1053,14 @@ impl<'t> Graph<'t> {
             return Ok(has_bit(bits, node));
         }
         Ok(on!(self, labels => labels.get((label, node)).map_err(storage)?.is_some()))
+    }
+
+    fn read_bits(&self, label: u32, words: usize) -> Result<Vec<u64>> {
+        let mut bits = vec![0; words];
+        for id in self.scan(Some(label))? {
+            set_bit(&mut bits, id?);
+        }
+        Ok(bits)
     }
 
     /// The nodes with a label as a set of bits, if [`Self::has_label`] uses one.
@@ -997,7 +1141,7 @@ impl<'t> Graph<'t> {
             None => self.node_count()?,
         };
         let words = self.last_with(label)? / 64 + 1;
-        let is_dense = words <= size.saturating_mul(4) && words < MOST_KEPT as u64 / 8;
+        let is_dense = words <= size.saturating_mul(4) && words < MOST_IN_LISTS as u64 / 8;
         let words = if is_dense { words } else { 0 };
         let mut bits = vec![0; usize::try_from(words).unwrap_or(0)];
         let mut is_whole = is_dense;
@@ -1020,7 +1164,7 @@ impl<'t> Graph<'t> {
         let kept = &mut *self.kept.borrow_mut();
         if is_whole
             && !matches!(kept.labels.get(&label), Some(Labelled::Bits(..)))
-            && kept.has_room(bits.len() * size_of::<u64>())
+            && kept.has_room_for_list(bits.len() * size_of::<u64>())
         {
             let count = usize::try_from(size).unwrap_or(usize::MAX);
             kept.labels
@@ -1077,6 +1221,84 @@ impl<'t> Graph<'t> {
             return Ok(Hops { node, span, from });
         }
         Ok(Self::read_hops(node, &hops))
+    }
+
+    /// How many hops a node has on a side, or how many that lead to a node with this label.
+    /// `None` if it is better to look at the hops: only a graph that is too large to keep its
+    /// relationships has these numbers, once enough nodes were asked for.
+    pub(crate) fn degree(&self, node: u64, side: Side, label: Option<u32>) -> Result<Option<u64>> {
+        let place = (side.at, label);
+        {
+            let kept = &mut *self.kept.borrow_mut();
+            if !kept.full || side.direction == Direction::Both {
+                return Ok(None);
+            }
+            match kept.degrees.get_mut(&place) {
+                Some(Degrees::Known(degrees)) => {
+                    let degree = usize::try_from(node).ok().and_then(|at| degrees.get(at));
+                    return Ok(Some(degree.copied().unwrap_or(0).into()));
+                }
+                Some(Degrees::Ask(0)) => {}
+                Some(Degrees::Ask(left)) => {
+                    *left -= 1;
+                    return Ok(None);
+                }
+                None => {
+                    let all = on!(self, relationships => relationships.len().map_err(storage)?);
+                    kept.degrees.insert(place, Degrees::Ask(all / LOOK_UPS));
+                    return Ok(None);
+                }
+            }
+            let last = usize::try_from(self.last_with(None)?).unwrap_or(usize::MAX);
+            if !kept.has_room_for_list(last.saturating_add(1).saturating_mul(size_of::<u32>())) {
+                kept.degrees.insert(place, Degrees::Ask(u64::MAX));
+                return Ok(None);
+            }
+        }
+        let degrees = self.read_degrees(side, label)?;
+        let degree = usize::try_from(node).ok().and_then(|at| degrees.get(at));
+        let degree = degree.copied().unwrap_or(0).into();
+        self.kept
+            .borrow_mut()
+            .degrees
+            .insert(place, Degrees::Known(degrees.into()));
+        Ok(Some(degree))
+    }
+
+    fn read_degrees(&self, side: Side, label: Option<u32>) -> Result<Vec<u32>> {
+        let bits = match label {
+            Some(label) => {
+                let words = usize::try_from(self.last_with(Some(label))? / 64);
+                Some(self.read_bits(label, words.unwrap_or(usize::MAX - 1) + 1)?)
+            }
+            None => None,
+        };
+        let last = self.last_with(None)?;
+        let mut degrees = vec![0; usize::try_from(last).unwrap_or(0) + 1];
+        let mut add = |(node, kind, _): (u64, u32, u64), other| {
+            let is_wanted = side.kind.is_none_or(|wanted| wanted == kind)
+                && bits.as_ref().is_none_or(|bits| has_bit(bits, other));
+            if is_wanted
+                && let Ok(at) = usize::try_from(node)
+                && let Some(degree) = degrees.get_mut(at)
+            {
+                *degree += 1;
+            }
+        };
+        if side.direction == Direction::Outgoing {
+            on_links!(self, outgoing => for entry in outgoing.iter().map_err(storage)? {
+                self.watch.tick()?;
+                let (key, other) = entry.map_err(storage)?;
+                add(key.value(), other.value());
+            });
+        } else {
+            on_links!(self, incoming => for entry in incoming.iter().map_err(storage)? {
+                self.watch.tick()?;
+                let (key, other) = entry.map_err(storage)?;
+                add(key.value(), other.value());
+            });
+        }
+        Ok(degrees)
     }
 
     /// Like [`Self::kept_hops`] and then [`Self::with_hops`], with one search less.
@@ -1266,6 +1488,7 @@ impl<'t> Graph<'t> {
         let RelationshipRecord {
             kind, start, end, ..
         } = *record;
+        *self.type_changes.entry(kind).or_default() += 1;
         let tables = self.writable()?;
         let links = tables.links.get_mut();
         links.new.push((start, kind, id, end));
@@ -1300,6 +1523,7 @@ impl<'t> Graph<'t> {
         links.store()?;
         links.outgoing.remove((start, kind, id)).map_err(storage)?;
         links.incoming.remove((end, kind, id)).map_err(storage)?;
+        *self.type_changes.entry(kind).or_default() -= 1;
         Ok(())
     }
 
@@ -1585,6 +1809,8 @@ impl<'t> Graph<'t> {
         } else {
             found.push("a property index has nodes that do not belong there".into());
         }
+        let counts = self.type_counts()?;
+        let mut types: BTreeMap<u32, u64> = BTreeMap::new();
         let ids = on!(self, relationships => relationships.range(0..).map_err(storage)?);
         let mut relationships = 0;
         for entry in ids {
@@ -1595,6 +1821,7 @@ impl<'t> Graph<'t> {
                 kind, start, end, ..
             } = record;
             relationships += 1;
+            *types.entry(kind).or_default() += 1;
             self.name(kind)?;
             for node in [start, end] {
                 if self.node(node)?.is_none() {
@@ -1608,6 +1835,9 @@ impl<'t> Graph<'t> {
             if out != Some(end) || into != Some(start) {
                 found.push(format!("relationship {id} is missing from a node's list"));
             }
+        }
+        if types != counts {
+            found.push("the count of a relationship type is wrong".into());
         }
         let listed = [
             on_links!(self, outgoing => outgoing.len().map_err(storage)?),

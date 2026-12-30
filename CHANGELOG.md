@@ -13,6 +13,14 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Changed
 
 - `dugum backup` also copies a file that other programs have open to read only.
+- How many nodes and relationships there are, all or by label or type, is stored and no longer counted by each query. A file of an older release is counted once when it is opened to write.
+- Graphs that are larger than the memory for them: many new relationships in one transaction are stored in longer runs, and counting paths reads the relationships of the last step only once.
+- The page of `dugum serve` shows what it knows while a large graph is still being counted.
+
+### Fixed
+
+- The page of `dugum serve` called a large database empty until everything was counted.
+- A double click on a node says so if the graph has no room for the neighbors.
 
 ## [0.2.0] - 2026-12-30
 

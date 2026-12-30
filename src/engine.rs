@@ -10,7 +10,7 @@ use crate::dense::QuickMap;
 use crate::error::{Error, ErrorKind, Result, failed};
 use crate::eval::{deleted, wrong_type};
 use crate::explain::Trace;
-use crate::matcher::{ByProperty, Found, InOrder, is_count, is_known};
+use crate::matcher::{ByProperty, Found, InOrder, is_count, is_known, is_stored};
 use crate::plan::{Aggregate, AggregateKind, Change, Expr, Mode, Pattern, Plan, Step};
 use crate::procedure::Procedure;
 use crate::store::{Direction, Graph};
@@ -201,6 +201,14 @@ impl<'t> Engine<'t> {
             {
                 rows.clear();
             }
+            if let ([row], [Stage::Match(pattern, false), Stage::Group(groups)]) =
+                (&rows[..], &mut stages[..])
+                && row.is_empty()
+                && is_stored(pattern, groups.keys, groups.aggregates)
+            {
+                self.read_stored(pattern, groups)?;
+                rows.clear();
+            }
             for row in rows {
                 if !self.push(&mut stages, row)? {
                     break;
@@ -227,6 +235,36 @@ impl<'t> Engine<'t> {
                 Stop::Group => {}
                 Stop::Sort(keys) => rows = self.sort(rows, keys)?,
             }
+        }
+    }
+
+    /// Fills the groups with counts that the graph has stored, if [`is_stored`] says so.
+    fn read_stored(&self, pattern: &Pattern, groups: &mut Groups<'_>) -> Result<()> {
+        if let [relationship] = &pattern.relationships[..] {
+            for (kind, count) in self.graph.type_counts()? {
+                let name = self.graph.name(kind)?;
+                if relationship.types.is_empty() || relationship.types.contains(&name) {
+                    self.trace_stored(pattern, count);
+                    groups.add_stored(&name, count);
+                }
+            }
+            return groups.check(self);
+        }
+        let count = match pattern.nodes[0].labels.first() {
+            None => self.graph.node_count()?,
+            Some(label) => match self.graph.find_name(label)? {
+                Some(label) => self.graph.label_count(label)?,
+                None => 0,
+            },
+        };
+        self.trace_stored(pattern, count);
+        groups.add_stored("", count);
+        Ok(())
+    }
+
+    fn trace_stored(&self, pattern: &Pattern, count: u64) {
+        if let Some(trace) = &self.trace {
+            trace.add(pattern, usize::try_from(count).unwrap_or(usize::MAX));
         }
     }
 
@@ -934,6 +972,15 @@ impl<'p> Groups<'p> {
     fn add(&mut self, engine: &Engine<'_>, row: &mut Row, times: u64) -> Result<()> {
         let place = self.place_of_row(engine, row)?;
         self.add_to(place, engine, row, times)
+    }
+
+    /// Adds this many rows. The only key that there can be is `name`.
+    fn add_stored(&mut self, name: &str, count: u64) {
+        let key = self.keys.iter().map(|_| Value::String(name.to_owned()));
+        let place = self.place(Key(key.collect()));
+        for accumulator in &mut self.found[place].1 {
+            accumulator.count(true, count);
+        }
     }
 
     fn place_of_row(&mut self, engine: &Engine<'_>, row: &mut Row) -> Result<usize> {

@@ -784,6 +784,7 @@ mod tests {
         TableDefinition::new("outgoing");
     const LABELS: TableDefinition<'static, (u32, u64), ()> = TableDefinition::new("labels");
     const COUNTS: TableDefinition<'static, u32, u64> = TableDefinition::new("label_counts");
+    const TYPE_COUNTS: TableDefinition<'static, u32, u64> = TableDefinition::new("type_counts");
     const INDEXES: TableDefinition<'static, (u32, u32), bool> = TableDefinition::new("indexes");
     const ENTRIES: TableDefinition<'static, (u32, u32, &'static [u8], u64), ()> =
         TableDefinition::new("index_entries");
@@ -792,9 +793,8 @@ mod tests {
 
     #[test]
     fn a_check_names_every_contradiction() {
-        let nothing: Damage = |_| Ok(());
-        let damages: [(Damage, &[&str]); 9] = [
-            (nothing, &[]),
+        let damages: [(Damage, &[&str]); 10] = [
+            (|_| Ok(()), &[]),
             (
                 |transaction| {
                     let mut labels = transaction.open_table(LABELS)?;
@@ -823,6 +823,14 @@ mod tests {
                     Ok(())
                 },
                 &["is not 2"],
+            ),
+            (
+                |transaction| {
+                    transaction.open_table(TYPE_COUNTS)?.pop_first()?;
+                    transaction.open_table(TYPE_COUNTS)?.insert(1000, 2)?;
+                    Ok(())
+                },
+                &["the count of a relationship type is wrong"],
             ),
             (
                 |transaction| {
@@ -861,8 +869,7 @@ mod tests {
             ),
             (
                 |transaction| {
-                    // The only node without a label.
-                    transaction.open_table(NODES)?.pop_last()?;
+                    transaction.open_table(NODES)?.pop_last()?; // The only one without a label.
                     Ok(())
                 },
                 &["has no node"],
@@ -908,6 +915,11 @@ mod tests {
             "(a)-->(b)-[:S]-(c:B)",
             "(a)-[:R]->(b)-->(c)-->(a)",
             "(a)--(b)--(c)--(a:B)",
+            "(a)-->(b)-->(c)",
+            "(a)-->(b)-[:S]->(c:B)",
+            "(a)<--(b)<-[:R]-(c:A)",
+            "(a)-->(b)<--(c)",
+            "(a)-->(b)-[:R]->(c)-->(d:A:B)",
             "(a)-[:R|S]->(b)-->(a)",
             "(a)-[:R*1..2]->(b {k: 1})",
             "(a:A) WHERE 3 < a.i <= 20",
@@ -921,15 +933,80 @@ mod tests {
                 let query = format!("MATCH {pattern} RETURN {results}");
                 let usual = database.run_with(&query, &parameters).unwrap();
                 let plan = database.plans()[&query].clone();
-                let kept = RefCell::new(Kept::without_room());
-                let (snapshot, _) = database.shelf.begin_read(database.inner.reader()).unwrap();
-                let graph = Graph::read(snapshot, &kept);
-                let rows = Engine::new(graph, &parameters, plan.number, None)
-                    .run(&plan)
-                    .unwrap();
-                assert!(!rows.is_empty(), "{query}");
-                assert_eq!(rows, usual.rows, "{query}");
+                for has_lists in [false, true] {
+                    let kept = RefCell::new(Kept::without_room(has_lists));
+                    let (snapshot, _) = database.shelf.begin_read(database.inner.reader()).unwrap();
+                    let graph = Graph::read(snapshot, &kept);
+                    let rows = Engine::new(graph, &parameters, plan.number, None)
+                        .run(&plan)
+                        .unwrap();
+                    assert!(!rows.is_empty(), "{query}");
+                    assert_eq!(rows, usual.rows, "{query}");
+                }
             }
+        }
+    }
+
+    #[test]
+    fn types_are_counted_again_after_an_older_release() {
+        // What a release that does not know the counts can leave behind.
+        let changes: [Damage; 3] = [
+            |transaction| {
+                transaction.delete_table(TYPE_COUNTS)?;
+                Ok(())
+            },
+            |transaction| {
+                for table in ["outgoing", "incoming"] {
+                    let table: TableDefinition<'_, (u64, u32, u64), u64> =
+                        TableDefinition::new(table);
+                    transaction.open_table(table)?.pop_first()?;
+                }
+                let relationships: TableDefinition<'_, u64, &[u8]> =
+                    TableDefinition::new("relationships");
+                transaction.open_table(relationships)?.pop_first()?;
+                Ok(())
+            },
+            |transaction| {
+                let meta: TableDefinition<'_, &str, u64> = TableDefinition::new("meta");
+                transaction.open_table(meta)?.remove("counted_until")?;
+                let mut counts = transaction.open_table(TYPE_COUNTS)?;
+                let (first, last) = (
+                    counts.first()?.unwrap().0.value(),
+                    counts.last()?.unwrap().0.value(),
+                );
+                counts.insert(first, 1)?;
+                counts.insert(last, 2)?;
+                Ok(())
+            },
+        ];
+        for (at, (change, expected)) in changes
+            .into_iter()
+            .zip([[2, 1], [1, 1], [2, 1]])
+            .enumerate()
+        {
+            let mut database = Database::in_memory().unwrap();
+            database
+                .run("CREATE (a)-[:R]->(a), (a)-[:R]->(a), (a)-[:S]->(a)")
+                .unwrap();
+            let transaction = database.begin_write().unwrap().open.take().unwrap().0;
+            change(&transaction).unwrap();
+            transaction.commit().unwrap();
+            let count = |database: &Database| {
+                let query = "MATCH ()-[r]->() RETURN type(r) AS t, count(r) AS n ORDER BY t";
+                let rows = database.run(query).unwrap().rows;
+                let expected = [("R", expected[0]), ("S", expected[1])];
+                assert_eq!(rows, expected.map(|(t, n)| [t.into(), n.into()]), "{at}");
+            };
+            // As in a file that is open to read only, and then as after opening it to write.
+            count(&database);
+            prepare(database.inner.writer().unwrap()).unwrap();
+            count(&database);
+            database.run("CREATE (a)-[:S]->(a)-[:S]->(a)").unwrap();
+            database
+                .run("MATCH ()-[r:S]->() WITH r LIMIT 2 DELETE r")
+                .unwrap();
+            count(&database);
+            assert!(database.check().unwrap().is_empty(), "{at}");
         }
     }
 }

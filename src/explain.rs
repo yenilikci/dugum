@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::engine::{Engine, Row};
 use crate::error::Result;
-use crate::matcher::{ByProperty, Route};
+use crate::matcher::{ByProperty, Route, is_stored};
 use crate::plan::{Mode, Pattern, Plan, Step};
 use crate::store::Direction;
 use crate::value::{Name, Value};
@@ -115,7 +115,25 @@ impl Engine<'_> {
                 });
             }
             let mut rows = 1;
-            for step in steps {
+            for (at, step) in steps.iter().enumerate() {
+                if at == 0
+                    && let [
+                        Step::Match {
+                            pattern,
+                            optional: false,
+                        },
+                        Step::Group { keys, aggregates },
+                        ..,
+                    ] = &steps[..]
+                    && is_stored(pattern, keys, aggregates)
+                {
+                    lines.push(Line {
+                        text: format!("Look up the number of {}", all(pattern)),
+                        estimate: None,
+                        rows: Some(self.trace.as_ref().map_or(0, |trace| trace.rows(pattern))),
+                    });
+                    continue;
+                }
                 self.describe_step(step, &mut rows, &mut lines)?;
             }
             total += rows;

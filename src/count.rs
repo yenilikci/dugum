@@ -142,6 +142,9 @@ impl<'a, 't> Counter<'a, 't> {
         if is_circle && self.mark()? {
             return self.count_marked(at, each);
         }
+        if let Some(count) = self.count_unseen(at)? {
+            return Ok(count);
+        }
         let Step { follow, side, .. } = &self.steps[at];
         let hops = self.graph.kept_hops(self.nodes[follow.from], *side)?;
         if at + 1 == self.steps.len() {
@@ -220,6 +223,30 @@ impl<'a, 't> Counter<'a, 't> {
         let found = self.count(at + 1, each);
         self.used.pop();
         found
+    }
+
+    /// The number of hops of the last step, if it can be told without a look at them.
+    fn count_unseen(&self, at: usize) -> Result<Option<u64>> {
+        let Step { follow, side, .. } = &self.steps[at];
+        let label = match follow.labels[..] {
+            [] => None,
+            [label] => Some(label),
+            _ => return Ok(None),
+        };
+        if at + 1 < self.steps.len() || self.end.is_some() || follow.closes {
+            return Ok(None);
+        }
+        let node = self.nodes[follow.from];
+        // One that is in use would have to be taken out.
+        let is_among = |hop: &Hop| match follow.direction {
+            Direction::Outgoing => hop.start == node,
+            Direction::Incoming => hop.end == node,
+            Direction::Both => true,
+        };
+        if self.used.iter().any(is_among) {
+            return Ok(None);
+        }
+        self.graph.degree(node, *side, label)
     }
 
     /// Collects where these hops lead, if they can be the last one.

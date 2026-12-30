@@ -1079,6 +1079,38 @@ pub(crate) fn is_count(aggregate: &Aggregate) -> bool {
     aggregate.kind == AggregateKind::Count && !aggregate.distinct
 }
 
+/// Whether the graph has stored all that these keys and aggregates ask for: how many nodes
+/// there are, all or with one label, or how many relationships, all or by type.
+pub(crate) fn is_stored(pattern: &Pattern, keys: &[Expr], aggregates: &[Aggregate]) -> bool {
+    let (is_plain, key) = match (&pattern.nodes[..], &pattern.relationships[..]) {
+        ([node], []) => (node.labels.len() < 2, None),
+        ([start, end], [relationship]) => (
+            start.labels.is_empty()
+                && end.labels.is_empty()
+                && !relationship.bound
+                && relationship.length.is_none()
+                && relationship.direction != Direction::Both,
+            Some(relationship.slot),
+        ),
+        _ => return false,
+    };
+    is_plain
+        && pattern.tests.is_empty()
+        && pattern.nodes.iter().all(|node| !node.bound)
+        && pattern.paths.iter().all(|path| path.slot.is_none())
+        && match keys {
+            [] => true,
+            [Expr::Call(function, arguments)] => {
+                function.name == "type"
+                    && matches!(&arguments[..], [Expr::Slot(slot)] if Some(*slot) == key)
+            }
+            _ => false,
+        }
+        && aggregates.iter().all(|aggregate| {
+            is_count(aggregate) && matches!(aggregate.argument, None | Some(Expr::Slot(_)))
+        })
+}
+
 /// Whether a group is the same, whatever is in the slots in `unknown`, as long as it is
 /// not null.
 fn reads_only_known(keys: &[Expr], aggregates: &[Aggregate], unknown: &[usize]) -> bool {

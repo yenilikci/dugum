@@ -800,6 +800,50 @@ fn tangled_graph(seed: u64) -> Database {
 }
 
 #[test]
+fn stored_counts_are_the_number_of_rows() {
+    let database = tangled_graph(1);
+    let changes = [
+        "MATCH (a:A)-[r:R]->() WITH a, r LIMIT 5 DELETE r REMOVE a:A",
+        "CREATE (:A)-[:NEW]->(:C)",
+        "MATCH (n:C) DETACH DELETE n",
+    ];
+    for change in ["RETURN 1"].iter().chain(&changes) {
+        database.run(change).unwrap();
+        for pattern in [
+            "(n)",
+            "(n:A)",
+            "(n:NONE)",
+            "()-[n]->()",
+            "()<-[n:R]-()",
+            "()-[n:S|R|S]->()",
+            "()-[n:NONE]->()",
+        ] {
+            let count = |test: &str| {
+                let query = format!("MATCH {pattern} {test} RETURN count(n), count(*)");
+                database.run(&query).unwrap().rows
+            };
+            // The test makes it look at each of them.
+            assert_eq!(
+                count(""),
+                count("WHERE id(n) >= 0"),
+                "{pattern} after {change}"
+            );
+        }
+        let types = |test: &str| {
+            let query = format!("MATCH ()-[r]->() {test} RETURN type(r) AS t, count(*) ORDER BY t");
+            database.run(&query).unwrap().rows
+        };
+        assert_eq!(types(""), types("WHERE id(r) >= 0"), "after {change}");
+    }
+    // A transaction sees its own changes.
+    let database = Database::in_memory().unwrap();
+    let mut transaction = database.begin().unwrap();
+    transaction.run("CREATE ()-[:R]->()").unwrap();
+    let count = "MATCH ()-[r]->() RETURN count(r)";
+    assert_eq!(transaction.run(count).unwrap().rows, [[1.into()]]);
+}
+
+#[test]
 fn counts_are_the_number_of_rows() {
     let patterns = [
         "(a)-->(b)",
