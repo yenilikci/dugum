@@ -758,6 +758,8 @@ fn a_backup_has_the_graph_of_one_moment_while_others_write() {
     let (kind, _) = refusal(&copy, "CREATE (:N {i: 7})");
     assert_eq!(kind, ErrorKind::ConstraintVerificationFailed);
 
+    // Windows does not let others read the file while it is open.
+    drop(copy);
     // It replaces nothing and leaves nothing behind.
     let before = fs::read(&to).unwrap();
     let error = database.back_up(&to).unwrap_err().to_string();
