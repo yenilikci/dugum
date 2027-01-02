@@ -88,12 +88,53 @@ pub struct Path {
     pub relationships: Vec<Relationship>,
 }
 
+impl Node {
+    fn size(&self) -> usize {
+        let labels = self
+            .labels
+            .iter()
+            .map(|label| size_of::<String>() + label.len());
+        size_of::<Self>() + labels.sum::<usize>() + map_size(&self.properties)
+    }
+}
+
+impl Relationship {
+    fn size(&self) -> usize {
+        size_of::<Self>() + self.kind.len() + map_size(&self.properties)
+    }
+}
+
+fn map_size(map: &BTreeMap<String, Value>) -> usize {
+    let entries = map.iter();
+    entries
+        .map(|(name, value)| size_of::<String>() + name.len() + value.size())
+        .sum()
+}
+
 impl Value {
     pub(crate) fn node(id: u64) -> Self {
         Self::Node(Box::new(Node {
             id,
             ..Node::default()
         }))
+    }
+
+    /// About how many bytes it takes in memory.
+    pub(crate) fn size(&self) -> usize {
+        let more = match self {
+            Self::String(text) => text.len(),
+            Self::List(items) => items.iter().map(Self::size).sum(),
+            Self::Map(map) => map_size(map),
+            Self::Node(node) => node.size(),
+            Self::Relationship(relationship) => relationship.size(),
+            Self::Path(path) => {
+                let nodes: usize = path.nodes.iter().map(Node::size).sum();
+                let relationships = path.relationships.iter().map(Relationship::size);
+                size_of::<Path>() + nodes + relationships.sum::<usize>()
+            }
+            _ => 0,
+        };
+        size_of::<Self>() + more
     }
 
     pub(crate) fn is_null(&self) -> bool {

@@ -5,6 +5,7 @@ use crate::ast::{Operator, Quantifier};
 use crate::engine::{Engine, Row};
 use crate::error::{Error, ErrorKind, Result, failed};
 use crate::functions::{not_a_map, number};
+use crate::limits::Watch;
 use crate::plan::Expr;
 use crate::temporal;
 use crate::value::Value;
@@ -22,12 +23,18 @@ impl Engine<'_> {
             Expr::Slot(slot) => row[*slot].clone(),
             Expr::List(items) => Value::List(self.eval_all(items, row)?),
             Expr::Map(entries) => {
-                let entries = entries
-                    .iter()
-                    .map(|(k, v)| Ok((k.clone(), self.eval(v, row)?)));
+                let mut size = 0;
+                let entries = entries.iter().map(|(name, value)| {
+                    let value = self.eval(value, row)?;
+                    self.graph.watch.grow(&mut size, &value)?;
+                    Ok((name.clone(), value))
+                });
                 Value::Map(entries.collect::<Result<_>>()?)
             }
-            Expr::Property(inner, name) => self.property(&*self.look(inner, row)?, name)?,
+            Expr::Property(inner, name) => match &**inner {
+                Expr::Slot(slot) => self.property(&row[*slot], name)?,
+                inner => self.property(&*self.look(inner, row)?, name)?,
+            },
             Expr::Index(inner, index) => {
                 let index = self.eval(index, row)?;
                 self.index(&*self.look(inner, row)?, &index)?
@@ -101,13 +108,16 @@ impl Engine<'_> {
                 }
             }
             Expr::Call(function, arguments) => {
-                function.call(self, &self.eval_all(arguments, row)?)?
+                let value = function.call(self, &self.eval_all(arguments, row)?)?;
+                self.graph.watch.grow(&mut 0, &value)?;
+                value
             }
             Expr::Comprehension { list, test, result } => {
                 let Some(items) = self.list(list, row)? else {
                     return Ok(Value::Null);
                 };
                 let mut results = Vec::new();
+                let mut size = 0;
                 for item in items {
                     self.graph.watch.tick()?;
                     let value = Self::with_item(item, row, |row| {
@@ -121,7 +131,10 @@ impl Engine<'_> {
                             None => Ok(row.last().cloned()),
                         }
                     })?;
-                    results.extend(value);
+                    if let Some(value) = value {
+                        self.graph.watch.grow(&mut size, &value)?;
+                        results.push(value);
+                    }
                 }
                 Value::List(results)
             }
@@ -163,8 +176,11 @@ impl Engine<'_> {
             }
             Expr::PatternComprehension { pattern, result } => {
                 let mut results = Vec::new();
+                let mut size = 0;
                 self.matches(pattern, row.clone(), &mut |row| {
-                    results.push(self.eval(result, row)?);
+                    let value = self.eval(result, row)?;
+                    self.graph.watch.grow(&mut size, &value)?;
+                    results.push(value);
                     Ok(true)
                 })?;
                 Value::List(results)
@@ -180,7 +196,9 @@ impl Engine<'_> {
     }
 
     /// The same as [`Self::eval`], without a copy of what is there already. A list can be
-    /// long, and a query can look into it once for each row.
+    /// long, and a query can look into it once for each row. Inside of [`Self::eval`] it would
+    /// make all expressions slower.
+    #[inline(never)]
     fn look<'v>(&'v self, expr: &'v Expr, row: &'v mut Row) -> Result<Cow<'v, Value>> {
         Ok(match expr {
             Expr::Constant(value) => Cow::Borrowed(value),
@@ -191,7 +209,16 @@ impl Engine<'_> {
     }
 
     pub(crate) fn eval_all(&self, exprs: &[Expr], row: &mut Row) -> Result<Vec<Value>> {
-        exprs.iter().map(|expr| self.eval(expr, row)).collect()
+        if !self.graph.watch.measures() {
+            return exprs.iter().map(|expr| self.eval(expr, row)).collect();
+        }
+        let mut size = 0;
+        let values = exprs.iter().map(|expr| {
+            let value = self.eval(expr, row)?;
+            self.graph.watch.grow(&mut size, &value)?;
+            Ok(value)
+        });
+        values.collect()
     }
 
     /// The value of a condition; `None` is null.
@@ -313,10 +340,7 @@ impl Engine<'_> {
                 let (a, b) = (self.truth(a, row)?, self.truth(b, row)?);
                 return Ok(from_truth(a.zip(b).map(|(a, b)| a != b)));
             }
-            Operator::In => {
-                let item = self.eval(a, row)?;
-                return contains(&item, &*self.look(b, row)?);
-            }
+            Operator::In => return self.is_in(a, b, row),
             _ => {}
         }
         let (a, b) = (self.eval(a, row)?, self.eval(b, row)?);
@@ -334,9 +358,15 @@ impl Engine<'_> {
             | Operator::Multiply
             | Operator::Divide
             | Operator::Remainder
-            | Operator::Power => calculate(operator, a, b),
+            | Operator::Power => calculate(&self.graph.watch, operator, a, b),
             _ => Ok(from_truth(compare(operator, &a, &b))),
         }
+    }
+
+    #[inline(never)]
+    fn is_in(&self, item: &Expr, list: &Expr, row: &mut Row) -> Result<Value> {
+        let item = self.eval(item, row)?;
+        contains(&item, &*self.look(list, row)?)
     }
 
     /// The properties of a node or relationship, or the map itself.
@@ -437,28 +467,33 @@ fn slice(list: Value, from: Option<Value>, to: Option<Value>) -> Result<Value> {
     Ok(Value::List(items))
 }
 
-fn calculate(operator: Operator, a: Value, b: Value) -> Result<Value> {
+fn calculate(watch: &Watch<'_>, operator: Operator, a: Value, b: Value) -> Result<Value> {
     if operator == Operator::Add {
+        // Only these get larger than the two values they are made of.
+        let grown = |value: Value| {
+            watch.grow(&mut 0, &value)?;
+            Ok(value)
+        };
         match (a, b) {
             (Value::Null, _) | (_, Value::Null) => return Ok(Value::Null),
             (Value::List(mut a), Value::List(b)) => {
                 a.extend(b);
-                return Ok(Value::List(a));
+                return grown(Value::List(a));
             }
             (Value::List(mut a), b) => {
                 a.push(b);
-                return Ok(Value::List(a));
+                return grown(Value::List(a));
             }
             (a, Value::List(mut b)) => {
                 b.insert(0, a);
-                return Ok(Value::List(b));
+                return grown(Value::List(b));
             }
-            (Value::String(a), Value::String(b)) => return Ok(Value::String(a + &b)),
+            (Value::String(a), Value::String(b)) => return grown(Value::String(a + &b)),
             (Value::String(a), b @ (Value::Integer(_) | Value::Float(_))) => {
-                return Ok(Value::String(format!("{a}{b}")));
+                return grown(Value::String(format!("{a}{b}")));
             }
             (a @ (Value::Integer(_) | Value::Float(_)), Value::String(b)) => {
-                return Ok(Value::String(format!("{a}{b}")));
+                return grown(Value::String(format!("{a}{b}")));
             }
             (a, b) => return arithmetic(operator, &a, &b),
         }

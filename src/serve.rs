@@ -20,6 +20,8 @@ use dugum::{Answer, Database, Limits, Node, Parameters, Relationship, Value};
 const MOST_SHOWN: usize = 5_000;
 /// How many rows a query can keep in memory.
 const MOST_ROWS: usize = 2_000_000;
+/// How many bytes these rows, or a single value, can take.
+const MOST_MEMORY: usize = 512 << 20;
 /// How many bytes the head and the body of a request can have.
 const LONGEST_HEAD: u64 = 16 << 10;
 const LONGEST_BODY: u64 = 16 << 20;
@@ -50,6 +52,7 @@ pub(crate) fn serve(
     let mut limits = Limits::default();
     limits.time = Some(time);
     limits.rows = Some(MOST_ROWS);
+    limits.memory = Some(MOST_MEMORY);
     thread::scope(|scope| {
         for stream in listener.incoming().flatten() {
             // If one fails, the browser notices, and the next can still work.

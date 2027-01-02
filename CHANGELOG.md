@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- `Limits::memory` stops a query whose rows or single values take too many bytes. `dugum serve` allows 512 MiB. Before, a short query that doubles a text again and again could use up all memory.
+
 ### Fixed
 
 - `UNWIND` of a variable copied the whole list for each of its items, and `x IN $list`, `list[i]` and `$map.key` copied the list or map each time. Long lists took far too long.

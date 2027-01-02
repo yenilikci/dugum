@@ -337,6 +337,7 @@ let stopping = null;
 const HINTS = {
   TimeLimit: "Add a LIMIT or start from fewer nodes. To allow more time, start dugum with --timeout.",
   RowLimit: "Add a LIMIT, or count or group instead of returning every row.",
+  MemoryLimit: "Add a LIMIT, or return shorter texts and lists.",
   Parameters: "Write them as a map, such as {name: 'Ada'}.",
 };
 

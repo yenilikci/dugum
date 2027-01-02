@@ -3192,3 +3192,68 @@ fn a_list_can_be_read_after_it_was_unwound() {
         assert_eq!(ask(&database, &query).to_string(), expected, "{query}");
     }
 }
+
+#[test]
+fn a_query_stops_when_it_needs_too_much_memory() {
+    let database = Database::in_memory().unwrap();
+    database
+        .run("CREATE (hub:Hub) WITH hub UNWIND range(1, 300) AS i CREATE (hub)-[:R]->(:N {i: i})")
+        .unwrap();
+    let text = Value::from("a".repeat(1000));
+    let parameters = Parameters::from([("t".to_owned(), text.clone())]);
+    database
+        .run_with("CREATE (:Big {t: $t})", &parameters)
+        .unwrap();
+    let doubled = |start: &str, step: &str| {
+        let steps = format!(" WITH {step} AS x").repeat(40);
+        format!("WITH {start} AS x{steps} RETURN 1")
+    };
+    let limits = |memory| {
+        let mut limits = Limits::default();
+        limits.memory = Some(memory);
+        limits
+    };
+    for query in [
+        // A value that grows.
+        &doubled("'a'", "x + x"),
+        &doubled("[1]", "x + x"),
+        &doubled("$t", "[x, x]"),
+        &doubled("$t", "{a: x, b: x}"),
+        &doubled("$t", "[i IN [1, 2] | x]"),
+        "RETURN size(replace($t, 'a', $t))",
+        "RETURN size(replace($t, '', $t))",
+        "RETURN size(split(replace($t, 'a', 'aaaaaaaaaaaaaaaaaaaa'), ''))",
+        "RETURN size(range(1, 9000000))",
+        "RETURN size([i IN range(1, 1000) | $t])",
+        "MATCH (h:Hub) RETURN size([(h)-->(n) | $t])",
+        // Rows that it keeps.
+        "UNWIND range(1, 300) AS i RETURN $t",
+        "UNWIND range(1, 300) AS i RETURN DISTINCT $t + i",
+        "UNWIND range(1, 300) AS i WITH i ORDER BY $t + i RETURN count(i)",
+        "UNWIND range(1, 300) AS i WITH $t + i AS key, count(*) AS n RETURN count(key)",
+        "UNWIND range(1, 300) AS i RETURN size(collect($t))",
+        "UNWIND range(1, 300) AS i RETURN count(DISTINCT $t + i)",
+        "UNWIND range(1, 300) AS i WITH i, max($t) AS most RETURN count(most)",
+        "UNWIND range(1, 300) AS i WITH i, min($t) AS least RETURN count(least)",
+        "UNWIND range(1, 300) AS i WITH i, $t AS t MERGE (n:Hub) RETURN count(t)",
+        // Only the answer has the properties of a node.
+        "MATCH (n:Big) UNWIND range(1, 300) AS i RETURN n",
+    ] {
+        match database.run_within(limits(200_000), query, &parameters) {
+            Err(Error::Query(error)) => assert_eq!(error.code, "MemoryLimit", "{query}"),
+            other => panic!("{query}: {other:?}"),
+        }
+    }
+    // What is gone does not count any more.
+    for query in [
+        "UNWIND range(1, 300) AS i WITH i, $t AS t RETURN count(t)",
+        "UNWIND range(1, 300) AS i WITH i WHERE EXISTS { UNWIND [$t] AS t RETURN t } RETURN count(i)",
+        "UNWIND range(1, 300) AS i WITH i ORDER BY i WITH i ORDER BY -i WITH i ORDER BY i \
+         WITH i ORDER BY -i WITH i ORDER BY i WITH i ORDER BY -i RETURN count(i)",
+        "UNWIND range(1, 300) AS i MERGE (n:N {i: i}) MERGE (m:N {i: i}) RETURN count(n)",
+    ] {
+        let answer = database.run_within(limits(120_000), query, &parameters);
+        let answer = answer.unwrap_or_else(|error| panic!("{query}: {error}"));
+        assert_eq!(answer.rows, [[Value::from(300)]], "{query}");
+    }
+}

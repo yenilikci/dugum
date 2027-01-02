@@ -4,6 +4,7 @@ use crate::dense::QuickSet;
 use crate::error::{ErrorKind, Result, failed};
 use crate::eval::overflow;
 use crate::functions::number;
+use crate::limits::Watch;
 use crate::plan::{Aggregate, AggregateKind};
 use crate::value::{Key, Value};
 
@@ -79,7 +80,13 @@ impl Accumulator {
         }
     }
 
-    pub(crate) fn add(&mut self, value: Value, extra: Option<&Value>) -> Result<()> {
+    /// Counts what it holds on to with `watch`, but leaves it to the caller to look at that.
+    pub(crate) fn add(
+        &mut self,
+        value: Value,
+        extra: Option<&Value>,
+        watch: &Watch<'_>,
+    ) -> Result<()> {
         if let Some(extra) = extra {
             self.percentile = number("percentile", extra)?;
             if !(0.0..=1.0).contains(&self.percentile) {
@@ -90,10 +97,11 @@ impl Accumulator {
         if value.is_null() {
             return Ok(());
         }
-        if let Some(seen) = &mut self.seen
-            && !seen.insert(&value)
-        {
-            return Ok(());
+        if let Some(seen) = &mut self.seen {
+            if !seen.insert(&value) {
+                return Ok(());
+            }
+            watch.hold(std::slice::from_ref(&value));
         }
         self.count += 1;
         match self.kind {
@@ -121,17 +129,23 @@ impl Accumulator {
             }
             AggregateKind::Least => {
                 if self.value.is_null() || value.order(&self.value).is_lt() {
+                    watch.hold(std::slice::from_ref(&value));
                     self.value = value;
                 }
             }
             AggregateKind::Greatest => {
                 if self.value.is_null() || value.order(&self.value).is_gt() {
+                    watch.hold(std::slice::from_ref(&value));
                     self.value = value;
                 }
             }
-            AggregateKind::Collect => self.items.push(value),
+            AggregateKind::Collect => {
+                watch.hold(std::slice::from_ref(&value));
+                self.items.push(value);
+            }
             AggregateKind::PercentileContinuous | AggregateKind::PercentileDiscrete => {
                 number("percentile", &value)?;
+                watch.hold(std::slice::from_ref(&value));
                 self.items.push(value);
             }
         }

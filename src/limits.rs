@@ -4,7 +4,8 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::error::{ErrorKind, Result, failed};
+use crate::error::{Error, ErrorKind, Result, failed};
+use crate::value::Value;
 
 /// How many ticks pass between two looks at the clock. A look takes longer than most
 /// ticks.
@@ -21,6 +22,10 @@ pub struct Limits {
     /// How many rows it may keep in memory at once. Groups and the values that `collect`
     /// and `DISTINCT` keep count like rows.
     pub rows: Option<usize>,
+    /// About how many bytes the values in these rows may take, and how many each value may
+    /// take that it computes. What it changes in the graph does not count. While it works, the
+    /// program can need a few times as much.
+    pub memory: Option<usize>,
 }
 
 /// All that can end a query early.
@@ -38,6 +43,8 @@ pub(crate) struct Watch<'a> {
     end: Option<Instant>,
     bounds: Bounds<'a>,
     ticks: Cell<u32>,
+    /// How many bytes the values take that it keeps. Stays 0 without a limit for them.
+    held: Cell<usize>,
 }
 
 impl<'a> Watch<'a> {
@@ -51,6 +58,7 @@ impl<'a> Watch<'a> {
             end,
             bounds,
             ticks: Cell::new(0),
+            held: Cell::new(0),
         };
         watch.check_stop()?;
         Ok(watch)
@@ -95,7 +103,7 @@ impl<'a> Watch<'a> {
         }
     }
 
-    /// Fails if a query may not keep this many rows.
+    /// Fails if a query may not keep this many rows, or what it [holds](Self::hold).
     #[inline]
     pub(crate) fn keep(&self, rows: usize) -> Result<()> {
         match self.bounds.limits.rows {
@@ -103,7 +111,71 @@ impl<'a> Watch<'a> {
                 let message = format!("the query keeps more than {most} rows in memory");
                 Err(failed(ErrorKind::LimitExceeded, "RowLimit", message))
             }
+            _ => self.fit(self.held.get()),
+        }
+    }
+
+    /// Whether the size of values matters.
+    #[inline]
+    pub(crate) fn measures(&self) -> bool {
+        self.bounds.limits.memory.is_some()
+    }
+
+    /// Fails if a query may not have this many bytes in memory.
+    #[inline]
+    pub(crate) fn fit(&self, size: usize) -> Result<()> {
+        match self.bounds.limits.memory {
+            Some(most) if size > most => Err(too_large(most)),
             _ => Ok(()),
         }
     }
+
+    /// Adds the size of a value to that of the others it goes with. Fails if they get too
+    /// large together.
+    #[inline]
+    pub(crate) fn grow(&self, size: &mut usize, value: &Value) -> Result<()> {
+        if self.measures() {
+            self.grow_by(size, value)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Apart from [`Self::grow`] for the same reason as [`Self::count`].
+    #[cold]
+    #[inline(never)]
+    fn grow_by(&self, size: &mut usize, value: &Value) -> Result<()> {
+        *size = size.saturating_add(value.size());
+        self.fit(*size)
+    }
+
+    /// Counts values that the query keeps. [`Self::keep`] looks whether they are too many.
+    #[inline]
+    pub(crate) fn hold(&self, values: &[Value]) {
+        if self.measures() {
+            self.hold_all(values);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn hold_all(&self, values: &[Value]) {
+        let size = values.iter().map(Value::size).sum();
+        self.held.set(self.held.get().saturating_add(size));
+    }
+
+    pub(crate) fn held(&self) -> usize {
+        self.held.get()
+    }
+
+    /// Goes back to what [`Self::held`] was before the query kept the values that are gone.
+    pub(crate) fn release(&self, held: usize) {
+        self.held.set(held);
+    }
+}
+
+#[cold]
+fn too_large(most: usize) -> Error {
+    let message = format!("the query needs more than {most} bytes of memory");
+    failed(ErrorKind::LimitExceeded, "MemoryLimit", message)
 }

@@ -153,9 +153,12 @@ impl<'t> Engine<'t> {
                 trace.add(plan, rows.len());
             }
         }
+        let count = rows.len();
         for value in rows.iter_mut().flatten() {
             self.graph.watch.tick()?;
             self.fill(value)?;
+            self.graph.watch.hold(std::slice::from_ref(value));
+            self.graph.watch.keep(count)?;
         }
         if plan.writes {
             for id in &self.deleted_nodes {
@@ -193,6 +196,7 @@ impl<'t> Engine<'t> {
         mut steps: &'p [Step],
         mut rows: Vec<Row>,
     ) -> Result<(Vec<Row>, &'p [Step])> {
+        let held = self.graph.watch.held();
         loop {
             let all = steps;
             let (mut stages, stop);
@@ -231,10 +235,13 @@ impl<'t> Engine<'t> {
                     trace.add(&all[all.len() - steps.len() - 1], rows.len());
                 }
             }
-            match stop {
-                Stop::Here => return Ok((rows, steps)),
-                Stop::Group => {}
-                Stop::Sort(keys) => rows = self.sort(rows, keys)?,
+            if let Stop::Sort(keys) = stop {
+                rows = self.sort(rows, keys)?;
+            }
+            // The next stages take these rows, and count what they keep of them.
+            self.graph.watch.release(held);
+            if matches!(stop, Stop::Here) {
+                return Ok((rows, steps));
             }
         }
     }
@@ -246,7 +253,7 @@ impl<'t> Engine<'t> {
                 let name = self.graph.name(kind)?;
                 if relationship.types.is_empty() || relationship.types.contains(&name) {
                     self.trace_stored(pattern, count);
-                    groups.add_stored(&name, count);
+                    groups.add_stored(self, &name, count);
                 }
             }
             return groups.check(self);
@@ -259,7 +266,7 @@ impl<'t> Engine<'t> {
             },
         };
         self.trace_stored(pattern, count);
-        groups.add_stored("", count);
+        groups.add_stored(self, "", count);
         Ok(())
     }
 
@@ -348,6 +355,7 @@ impl<'t> Engine<'t> {
         let [_, rest @ ..] = stages else {
             return Ok(false);
         };
+        let held = self.graph.watch.held();
         let is_found = self.matches_in_order(pattern, row, &order, most, &mut |row| {
             self.push(rest, pattern.copy(row))?;
             Ok(match rest {
@@ -357,6 +365,7 @@ impl<'t> Engine<'t> {
         })?;
         if !is_found && let [.., Stage::Rows(rows)] = rest {
             rows.clear();
+            self.graph.watch.release(held);
         }
         Ok(is_found)
     }
@@ -477,6 +486,7 @@ impl<'t> Engine<'t> {
             }
             Stage::Distinct(seen) => {
                 if seen.insert(Key(row.clone())) {
+                    self.graph.watch.hold(&row);
                     self.graph.watch.keep(seen.len())?;
                     self.push(rest, row)
                 } else {
@@ -535,6 +545,7 @@ impl<'t> Engine<'t> {
                 self.push_counted(rest, row)
             }
             Stage::Rows(rows) => {
+                self.graph.watch.hold(&row);
                 rows.push(row);
                 self.graph.watch.keep(rows.len())?;
                 Ok(true)
@@ -570,7 +581,10 @@ impl<'t> Engine<'t> {
         let mut keyed = Vec::with_capacity(rows.len());
         for mut row in rows {
             let values = keys.iter().map(|(key, _)| self.eval(key, &mut row));
-            keyed.push((values.collect::<Result<Vec<_>>>()?, row));
+            let values = values.collect::<Result<Vec<_>>>()?;
+            self.graph.watch.hold(&values);
+            keyed.push((values, row));
+            self.graph.watch.keep(keyed.len())?;
         }
         keyed.sort_by(|(a, _), (b, _)| {
             let orders = a.iter().zip(b).zip(keys).map(|((a, b), (_, descending))| {
@@ -664,6 +678,7 @@ impl<'t> Engine<'t> {
                 on_match,
             } => {
                 let mut merged = Vec::new();
+                let held = self.graph.watch.held();
                 for row in std::mem::take(rows) {
                     let old = merged.len();
                     self.check_merge(pattern, &row)?;
@@ -681,11 +696,15 @@ impl<'t> Engine<'t> {
                     } else {
                         on_match
                     };
+                    merged[old..]
+                        .iter()
+                        .for_each(|row| self.graph.watch.hold(row));
                     self.graph.watch.keep(merged.len())?;
                     for row in &mut merged[old..] {
                         self.apply(changes, row)?;
                     }
                 }
+                self.graph.watch.release(held);
                 *rows = merged;
             }
             Step::Change(changes) => {
@@ -981,9 +1000,9 @@ impl<'p> Groups<'p> {
     }
 
     /// Adds this many rows. The only key that there can be is `name`.
-    fn add_stored(&mut self, name: &str, count: u64) {
+    fn add_stored(&mut self, engine: &Engine<'_>, name: &str, count: u64) {
         let key = self.keys.iter().map(|_| Value::String(name.to_owned()));
-        let place = self.place(Key(key.collect()));
+        let place = self.place(engine, Key(key.collect()));
         for accumulator in &mut self.found[place].1 {
             accumulator.count(true, count);
         }
@@ -991,9 +1010,9 @@ impl<'p> Groups<'p> {
 
     fn place_of_row(&mut self, engine: &Engine<'_>, row: &mut Row) -> Result<usize> {
         Ok(if let [key] = self.keys {
-            self.place_of(&engine.eval(key, row)?)
+            self.place_of(engine, &engine.eval(key, row)?)
         } else {
-            self.place(Key(engine.eval_all(self.keys, row)?))
+            self.place(engine, Key(engine.eval_all(self.keys, row)?))
         })
     }
 
@@ -1026,10 +1045,10 @@ impl<'p> Groups<'p> {
                 .transpose()?;
             if keeps_values(aggregate) {
                 self.kept -= accumulator.kept();
-                accumulator.add(value, extra.as_ref())?;
+                accumulator.add(value, extra.as_ref(), &engine.graph.watch)?;
                 self.kept += accumulator.kept();
             } else {
-                accumulator.add(value, extra.as_ref())?;
+                accumulator.add(value, extra.as_ref(), &engine.graph.watch)?;
             }
         }
         self.check(engine)
@@ -1061,7 +1080,7 @@ impl<'p> Groups<'p> {
             && aggregates.iter().all(counts_nodes)
         {
             engine.graph.each_property(nodes, key, |value| {
-                let place = self.place_of(value);
+                let place = self.place_of(engine, value);
                 for accumulator in &mut self.found[place].1 {
                     accumulator.count(true, 1);
                 }
@@ -1074,7 +1093,7 @@ impl<'p> Groups<'p> {
         if let Some(key) = key {
             places.reserve(nodes.len());
             engine.graph.each_property(nodes, key, |value| {
-                places.push(self.place_of(value));
+                places.push(self.place_of(engine, value));
                 Ok(())
             })?;
         } else if self.keys.iter().all(|key| is_known(key, &[slot])) {
@@ -1117,7 +1136,7 @@ impl<'p> Groups<'p> {
                     let accumulator = &mut self.found[place(at)].1[column];
                     at += 1;
                     self.kept -= accumulator.kept();
-                    accumulator.add(value.clone(), None)?;
+                    accumulator.add(value.clone(), None, &engine.graph.watch)?;
                     self.kept += accumulator.kept();
                     Ok(())
                 })?;
@@ -1126,7 +1145,7 @@ impl<'p> Groups<'p> {
             engine.graph.each_property(nodes, name, |value| {
                 let accumulator = &mut self.found[place(at)].1[column];
                 at += 1;
-                accumulator.add(value.clone(), None)
+                accumulator.add(value.clone(), None, &engine.graph.watch)
             })?;
         }
         self.check(engine)
@@ -1140,23 +1159,23 @@ impl<'p> Groups<'p> {
 
     /// Where the group with this only key is in `found`. Adds the group if it is new.
     #[inline]
-    fn place_of(&mut self, key: &Value) -> usize {
+    fn place_of(&mut self, engine: &Engine<'_>, key: &Value) -> usize {
         if let Value::Integer(key) = key
             && let Some(Some((found, place))) = self.recent.get(remainder(*key))
             && found == key
         {
             return *place;
         }
-        self.find_place_of(key)
+        self.find_place_of(engine, key)
     }
 
-    fn find_place_of(&mut self, key: &Value) -> usize {
+    fn find_place_of(&mut self, engine: &Engine<'_>, key: &Value) -> usize {
         match key {
             Value::Integer(key) => {
                 let place = if let Some(place) = self.integers.get(key) {
                     *place
                 } else {
-                    let place = self.place(Key(vec![Value::Integer(*key)]));
+                    let place = self.place(engine, Key(vec![Value::Integer(*key)]));
                     self.integers.insert(*key, place);
                     place
                 };
@@ -1170,19 +1189,20 @@ impl<'p> Groups<'p> {
                 if let Some(place) = self.texts.get(text) {
                     return *place;
                 }
-                let place = self.place(Key(vec![key.clone()]));
+                let place = self.place(engine, Key(vec![key.clone()]));
                 self.texts.insert(text.clone(), place);
                 place
             }
-            key => self.place(Key(vec![key.clone()])),
+            key => self.place(engine, Key(vec![key.clone()])),
         }
     }
 
-    fn place(&mut self, key: Key) -> usize {
+    fn place(&mut self, engine: &Engine<'_>, key: Key) -> usize {
         if let Some(place) = self.places.get(&key) {
             return *place;
         }
         let accumulators = self.aggregates.iter().map(Accumulator::new).collect();
+        engine.graph.watch.hold(&key.0);
         self.found.push((key.0.clone(), accumulators));
         self.places.insert(key, self.found.len() - 1);
         self.found.len() - 1

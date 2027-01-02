@@ -96,7 +96,7 @@ transaction.commit()?;
 
 This is also the fast way to make many small changes, as only the commit waits for the disk. For millions of relationships, put millions into each transaction: once a graph is larger than the memory, each one touches most of the file.
 
-Pass values from outside as parameters, never as part of the text. `Database::run_within` stops a query that takes too long or keeps too many rows, and `Database::run_until` also when another thread asks for it. `Database::open_read_only` opens a file that nothing may change. `Database::add_procedure` lets queries `CALL` your own Rust code.
+Pass values from outside as parameters, never as part of the text. `Database::run_within` stops a query that takes too long, keeps too many rows or needs too much memory, and `Database::run_until` also when another thread asks for it. `Database::open_read_only` opens a file that nothing may change. `Database::add_procedure` lets queries `CALL` your own Rust code.
 
 ## Indexes
 

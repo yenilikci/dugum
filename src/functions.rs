@@ -129,7 +129,7 @@ static FUNCTIONS: &[Function] = functions! {
         Value::String(text) => Ok(text.chars().rev().collect::<String>().into()),
         _ => Err(wrong("reverse", &a[0])),
     };
-    "range" 2..=3, [] => List: |_, a| range(a);
+    "range" 2..=3, [] => List: range;
     "coalesce" 1..=usize::MAX, [] => Any: |_, a| {
         Ok(a.iter().find(|v| !v.is_null()).cloned().unwrap_or(Value::Null))
     };
@@ -140,12 +140,19 @@ static FUNCTIONS: &[Function] = functions! {
     "trim" 1..=1, [Kind::Text] => Text: |_, a| Ok(text("trim", &a[0])?.trim().into());
     "lTrim" 1..=1, [Kind::Text] => Text: |_, a| Ok(text("lTrim", &a[0])?.trim_start().into());
     "rTrim" 1..=1, [Kind::Text] => Text: |_, a| Ok(text("rTrim", &a[0])?.trim_end().into());
-    "replace" 3..=3, [Kind::Text] => Text: |_, a| {
+    "replace" 3..=3, [Kind::Text] => Text: |engine, a| {
         let [text, from, to] = [0, 1, 2].map(|i| text("replace", &a[i]));
-        Ok(text?.replace(from?, to?).into())
+        let (text, from, to) = (text?, from?, to?);
+        // The result can be as long as both together, multiplied.
+        let more = to.len().saturating_sub(from.len());
+        if more > 0 {
+            engine.graph.watch.fit(text.matches(from).count().saturating_mul(more))?;
+        }
+        Ok(text.replace(from, to).into())
     };
-    "split" 2..=2, [Kind::Text] => List: |_, a| {
+    "split" 2..=2, [Kind::Text] => List: |engine, a| {
         let parts = text("split", &a[0])?.split(text("split", &a[1])?);
+        engine.graph.watch.fit(parts.clone().count().saturating_mul(size_of::<Value>()))?;
         Ok(parts.collect::<Vec<_>>().into())
     };
     "substring" 2..=3, [Kind::Text] => Text: |_, a| {
@@ -385,7 +392,7 @@ pub(crate) fn whole(number: f64) -> Option<i64> {
     (-LIMIT..LIMIT).contains(&number).then_some(number as i64)
 }
 
-fn range(arguments: &[Value]) -> Result<Value> {
+fn range(engine: &Engine<'_>, arguments: &[Value]) -> Result<Value> {
     let mut numbers = [0, 0, 1];
     for (number, value) in numbers.iter_mut().zip(arguments) {
         let Value::Integer(i) = value else {
@@ -402,10 +409,16 @@ fn range(arguments: &[Value]) -> Result<Value> {
     if (step > 0) != (end >= start) && end != start {
         return Ok(Value::List(Vec::new()));
     }
-    if end.abs_diff(start) / step.unsigned_abs() >= LONGEST_RANGE {
+    let steps = end.abs_diff(start) / step.unsigned_abs();
+    if steps >= LONGEST_RANGE {
         let message = format!("`range` makes at most {LONGEST_RANGE} numbers");
         return Err(failed(ErrorKind::Argument, "NumberOutOfRange", message));
     }
+    let steps = usize::try_from(steps).unwrap_or(usize::MAX);
+    engine
+        .graph
+        .watch
+        .fit(steps.saturating_mul(size_of::<Value>()))?;
     let numbers = std::iter::successors(Some(start), |i| i.checked_add(step));
     let inside = |i: &i64| if step > 0 { *i <= end } else { *i >= end };
     Ok(Value::List(
