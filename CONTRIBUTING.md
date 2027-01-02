@@ -24,6 +24,7 @@ Thanks for your interest in dugum.
 
 ## Code rules
 
+- Tests must reach 90% of the lines. The checks measure it with `scripts/coverage.sh`, which lists the lines that no test reaches.
 - No `unsafe` code; the crate forbids it.
 - No `unwrap`, `expect` or `panic!` outside tests. Return errors instead.
 - Public items need doc comments, with `# Errors` and `# Panics` sections where they apply, and examples that use `?`, not `unwrap`.
