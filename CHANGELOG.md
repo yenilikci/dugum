@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.4.1] - 2027-01-02
+
 ### Fixed
 
 - With a limit for memory, as in `dugum serve`, a query may sort or keep rows that share a long list. It was refused, as if each row had its own copy.
@@ -65,7 +67,8 @@ The first release.
 - Indexes on the properties of nodes, and constraints that keep values unique.
 - The `dugum` program, which runs queries, checks a file for damage and makes it smaller.
 
-[Unreleased]: https://github.com/yenilikci/dugum/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/yenilikci/dugum/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/yenilikci/dugum/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/yenilikci/dugum/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/yenilikci/dugum/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/yenilikci/dugum/compare/v0.2.0...v0.3.0
