@@ -3261,6 +3261,8 @@ fn a_query_stops_when_it_needs_too_much_memory() {
         // Only the answer has the properties of a node.
         "MATCH (n:Big) UNWIND range(1, 300) AS i RETURN n",
         "MATCH (n:Big) RETURN [i IN range(1, 300) | n] AS l",
+        // Rows share a long list, and the answer has it for each of them.
+        "WITH range(1, 300) AS l UNWIND l AS i RETURN i, l ORDER BY -i",
     ] {
         match database.run_within(limits(200_000), query, &parameters) {
             Err(Error::Query(error)) => assert_eq!(error.code, "MemoryLimit", "{query}"),
@@ -3270,6 +3272,7 @@ fn a_query_stops_when_it_needs_too_much_memory() {
     // What is gone does not count any more.
     for query in [
         "UNWIND range(1, 300) AS i WITH i, $t AS t RETURN count(t)",
+        "WITH range(1, 100) AS l UNWIND l AS i WITH i, l ORDER BY -i RETURN max(size(l)) + 200",
         "UNWIND range(1, 300) AS i WITH i WHERE EXISTS { UNWIND [$t] AS t RETURN t } RETURN count(i)",
         "UNWIND range(1, 300) AS i WITH i ORDER BY i WITH i ORDER BY -i WITH i ORDER BY i \
          WITH i ORDER BY -i WITH i ORDER BY i WITH i ORDER BY -i RETURN count(i)",

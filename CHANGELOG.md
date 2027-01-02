@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- With a limit for memory, as in `dugum serve`, a query may sort or keep rows that share a long list. It was refused, as if each row had its own copy.
+
 ## [0.4.0] - 2027-01-02
 
 ### Added

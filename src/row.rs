@@ -46,12 +46,11 @@ impl Slot {
         }
     }
 
-    /// About how many bytes the value takes in memory, even if it is shared: the answer of the
-    /// query has a copy for each row.
+    /// About how many bytes the value takes in memory. Those that share it also share its size.
     pub(crate) fn size(&self) -> usize {
         match self {
             Self::Own(value) => value.size(),
-            Self::Shared(shared) => shared.size,
+            Self::Shared(shared) => shared.size / Rc::strong_count(shared),
         }
     }
 
