@@ -38,7 +38,8 @@ pub(crate) struct Engine<'t> {
 /// A step that handles one row at a time, or the collector at the end of them.
 enum Stage<'p> {
     Match(&'p Pattern, bool),
-    Unwind(&'p Expr),
+    /// Whether nothing reads the slot of the list later.
+    Unwind(&'p Expr, bool),
     Project(&'p [Expr], bool),
     Distinct(BTreeSet<Key>),
     Skip(u64),
@@ -278,7 +279,7 @@ impl<'t> Engine<'t> {
             };
             stages.push(match step {
                 Step::Match { pattern, optional } => Stage::Match(pattern, *optional),
-                Step::Unwind(list) => Stage::Unwind(list),
+                Step::Unwind { list, last } => Stage::Unwind(list, *last),
                 Step::Project { exprs, append } => Stage::Project(exprs, *append),
                 Step::Distinct => Stage::Distinct(BTreeSet::new()),
                 Step::Skip(count) => Stage::Skip(self.row_count(count)?),
@@ -446,8 +447,13 @@ impl<'t> Engine<'t> {
                     _ => Ok(go_on),
                 }
             }
-            Stage::Unwind(list) => {
-                let items = match self.eval(list, &mut row)? {
+            Stage::Unwind(list, is_last) => {
+                let list = match list {
+                    // Otherwise every row would get a copy of the whole list.
+                    Expr::Slot(slot) if *is_last => std::mem::replace(&mut row[*slot], Value::Null),
+                    list => self.eval(list, &mut row)?,
+                };
+                let items = match list {
                     Value::List(items) => items,
                     Value::Null => return Ok(true),
                     other => vec![other],
@@ -576,8 +582,8 @@ impl<'t> Engine<'t> {
         Ok(keyed.into_iter().map(|(_, row)| row).collect())
     }
 
-    pub(crate) fn parameter(&self, name: &str) -> Result<Value> {
-        self.parameters.get(name).cloned().ok_or_else(|| {
+    pub(crate) fn parameter(&self, name: &str) -> Result<&Value> {
+        self.parameters.get(name).ok_or_else(|| {
             let message = format!("the parameter `${name}` was not given");
             failed(ErrorKind::ParameterMissing, "MissingParameter", message)
         })

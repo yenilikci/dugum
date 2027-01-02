@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use crate::ast::{Operator, Quantifier};
@@ -17,7 +18,7 @@ impl Engine<'_> {
     pub(crate) fn eval(&self, expr: &Expr, row: &mut Row) -> Result<Value> {
         Ok(match expr {
             Expr::Constant(value) => value.clone(),
-            Expr::Parameter(name) => self.parameter(name)?,
+            Expr::Parameter(name) => self.parameter(name)?.clone(),
             Expr::Slot(slot) => row[*slot].clone(),
             Expr::List(items) => Value::List(self.eval_all(items, row)?),
             Expr::Map(entries) => {
@@ -26,13 +27,10 @@ impl Engine<'_> {
                     .map(|(k, v)| Ok((k.clone(), self.eval(v, row)?)));
                 Value::Map(entries.collect::<Result<_>>()?)
             }
-            Expr::Property(inner, name) => match &**inner {
-                Expr::Slot(slot) => self.property(&row[*slot], name)?,
-                inner => self.property(&self.eval(inner, row)?, name)?,
-            },
+            Expr::Property(inner, name) => self.property(&*self.look(inner, row)?, name)?,
             Expr::Index(inner, index) => {
-                let inner = self.eval(inner, row)?;
-                self.index(&inner, &self.eval(index, row)?)?
+                let index = self.eval(index, row)?;
+                self.index(&*self.look(inner, row)?, &index)?
             }
             Expr::Slice(list, from, to) => {
                 let list = self.eval(list, row)?;
@@ -181,6 +179,17 @@ impl Engine<'_> {
         })
     }
 
+    /// The same as [`Self::eval`], without a copy of what is there already. A list can be
+    /// long, and a query can look into it once for each row.
+    fn look<'v>(&'v self, expr: &'v Expr, row: &'v mut Row) -> Result<Cow<'v, Value>> {
+        Ok(match expr {
+            Expr::Constant(value) => Cow::Borrowed(value),
+            Expr::Parameter(name) => Cow::Borrowed(self.parameter(name)?),
+            Expr::Slot(slot) => Cow::Borrowed(&row[*slot]),
+            expr => Cow::Owned(self.eval(expr, row)?),
+        })
+    }
+
     pub(crate) fn eval_all(&self, exprs: &[Expr], row: &mut Row) -> Result<Vec<Value>> {
         exprs.iter().map(|expr| self.eval(expr, row)).collect()
     }
@@ -304,11 +313,14 @@ impl Engine<'_> {
                 let (a, b) = (self.truth(a, row)?, self.truth(b, row)?);
                 return Ok(from_truth(a.zip(b).map(|(a, b)| a != b)));
             }
+            Operator::In => {
+                let item = self.eval(a, row)?;
+                return contains(&item, &*self.look(b, row)?);
+            }
             _ => {}
         }
         let (a, b) = (self.eval(a, row)?, self.eval(b, row)?);
         match operator {
-            Operator::In => contains(&a, &b),
             Operator::StartsWith | Operator::EndsWith | Operator::Contains => Ok(match (&a, &b) {
                 (Value::String(a), Value::String(b)) => Value::Boolean(match operator {
                     Operator::StartsWith => a.starts_with(b.as_str()),

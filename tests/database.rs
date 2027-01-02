@@ -3114,3 +3114,81 @@ fn the_program_reads_and_writes_csv() {
         failed("--separator", answer);
     }
 }
+
+#[test]
+fn a_long_list_is_not_copied_for_each_row() {
+    let database = Database::in_memory().unwrap();
+    let list = Value::List((0..40_000).map(|i| format!("item {i}").into()).collect());
+    let short = ("short".to_owned(), Value::from(1));
+    let map = Value::Map([("list".to_owned(), list.clone()), short].into());
+    let parameters = Parameters::from([("list".to_owned(), list), ("map".to_owned(), map)]);
+    let mut limits = Limits::default();
+    // With copies, each takes minutes.
+    limits.time = Some(std::time::Duration::from_secs(15));
+    for query in [
+        "WITH $list AS list UNWIND list AS x RETURN count(x)",
+        "WITH $list AS list UNWIND list AS x WITH x WHERE x <> '' RETURN count(x)",
+        "WITH $list AS list UNWIND list AS x WITH x ORDER BY x RETURN count(x)",
+        "UNWIND range(1, 40000) AS i WITH i WHERE 'item 0' IN $list RETURN count(i)",
+        "UNWIND range(1, 40000) AS i WITH i WHERE $list[0] = 'item 0' RETURN count(i)",
+        "UNWIND range(1, 40000) AS i WITH i WHERE $map.short = 1 RETURN count(i)",
+    ] {
+        let answer = database.run_within(limits, query, &parameters);
+        let answer = answer.unwrap_or_else(|error| panic!("{query}: {error}"));
+        assert_eq!(answer.rows, [[Value::from(40_000)]], "{query}");
+    }
+}
+
+#[test]
+fn a_list_can_be_read_after_it_was_unwound() {
+    let database = Database::in_memory().unwrap();
+    database.run("CREATE (:N {i: 2})").unwrap();
+    for (query, expected) in [
+        ("UNWIND l AS x RETURN collect(x + size(l))", "[3, 4]"),
+        (
+            "UNWIND l AS x RETURN collect([x, l])",
+            "[[1, [1, 2]], [2, [1, 2]]]",
+        ),
+        ("UNWIND l AS x WITH * RETURN collect(l)", "[[1, 2], [1, 2]]"),
+        (
+            "UNWIND l AS x UNWIND l AS y RETURN collect(x + y)",
+            "[2, 3, 3, 4]",
+        ),
+        (
+            "UNWIND l AS x WITH x ORDER BY l[2 - x] RETURN collect(x)",
+            "[2, 1]",
+        ),
+        (
+            "UNWIND l AS x WITH x AS y WHERE size(l) = 2 RETURN collect(y)",
+            "[1, 2]",
+        ),
+        (
+            "UNWIND l AS x WITH max(x) AS m, l RETURN [m, l]",
+            "[2, [1, 2]]",
+        ),
+        (
+            "UNWIND l AS x MATCH (n {i: l[1]}) RETURN collect(n.i)",
+            "[2, 2]",
+        ),
+        (
+            "UNWIND l AS x WITH x WHERE EXISTS { MATCH (n) WHERE n.i IN l } RETURN collect(x)",
+            "[1, 2]",
+        ),
+        (
+            "UNWIND l AS x WITH x WHERE EXISTS { WITH 1 AS a RETURN a } RETURN collect(x)",
+            "[1, 2]",
+        ),
+        ("UNWIND l AS x RETURN collect([l IN [x] | l])", "[[1], [2]]"),
+        (
+            "UNWIND l AS x WITH x AS l UNWIND l AS x RETURN collect([x, l])",
+            "[[1, 1], [2, 2]]",
+        ),
+        (
+            "UNWIND l AS x MERGE (m:M {i: x}) SET m.l = l RETURN collect(m.l)",
+            "[[1, 2], [1, 2]]",
+        ),
+    ] {
+        let query = format!("WITH [1, 2] AS l {query}");
+        assert_eq!(ask(&database, &query).to_string(), expected, "{query}");
+    }
+}

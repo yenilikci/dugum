@@ -186,7 +186,7 @@ impl Engine<'_> {
             other => {
                 *rows = counted;
                 match other {
-                    Step::Unwind(_) => "Make a row for each item of a list".to_owned(),
+                    Step::Unwind { .. } => "Make a row for each item of a list".to_owned(),
                     Step::Create(pattern) => format!("Create {}", all(pattern)),
                     Step::Merge { pattern, .. } => {
                         format!("Create {} if nothing was found", all(pattern))

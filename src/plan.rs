@@ -64,7 +64,11 @@ pub(crate) enum Step {
         optional: bool,
     },
     /// Adds a slot for each item of the list.
-    Unwind(Expr),
+    Unwind {
+        list: Expr,
+        /// Whether the list is in a slot that nothing reads after this step.
+        last: bool,
+    },
     Create(Pattern),
     Merge {
         pattern: Pattern,
@@ -344,6 +348,8 @@ struct Planner<'a> {
     unready: Range<usize>,
     /// The slots that were read since this was last emptied.
     used: Vec<usize>,
+    /// The steps that unwind a slot which nothing has read since, each with the slot.
+    unwound: Vec<(usize, usize)>,
     parameters: Vec<String>,
     writes: bool,
     in_subquery: bool,
@@ -368,6 +374,7 @@ pub(crate) fn plan(
         scope: Vec::new(),
         unready: 0..0,
         used: Vec::new(),
+        unwound: Vec::new(),
         parameters: Vec::new(),
         writes: false,
         in_subquery: false,
@@ -440,8 +447,23 @@ impl Planner<'_> {
             }
             self.clause(clause, &mut steps, &mut columns)?;
         }
+        self.drop_slots(&mut steps);
         self.steps += steps.len();
         Ok((columns, steps))
+    }
+
+    /// Nothing can read the slots of the rows after this, so what was only unwound needs
+    /// no copies.
+    fn drop_slots(&mut self, steps: &mut [Step]) {
+        // The slots outside of a subquery stay.
+        if self.in_subquery {
+            return;
+        }
+        for (step, _) in self.unwound.drain(..) {
+            if let Some(Step::Unwind { last, .. }) = steps.get_mut(step) {
+                *last = true;
+            }
+        }
     }
 
     fn clause(
@@ -483,7 +505,12 @@ impl Planner<'_> {
             Clause::Unwind { list, name } => {
                 let (list, _) = self.expr(list)?;
                 self.declare(name, Kind::Any)?;
-                steps.push(Step::Unwind(list));
+                if let Expr::Slot(slot) = list
+                    && !self.in_subquery
+                {
+                    self.unwound.push((steps.len(), slot));
+                }
+                steps.push(Step::Unwind { list, last: false });
             }
             Clause::Create(paths) => {
                 steps.push(Step::Create(self.pattern(paths, Purpose::Create)?));
@@ -618,11 +645,13 @@ impl Planner<'_> {
 
     // Variables
 
-    fn find(&self, name: &str) -> Option<usize> {
+    /// The slot of a variable that something reads.
+    fn find(&mut self, name: &str) -> Option<usize> {
         let slot = self
             .scope
             .iter()
             .rposition(|b| b.name.as_deref() == Some(name))?;
+        self.unwound.retain(|(_, unwound)| *unwound != slot);
         (!self.unready.contains(&slot)).then_some(slot)
     }
 
@@ -976,6 +1005,7 @@ impl Planner<'_> {
         if append {
             self.scope.extend(bindings.iter().cloned());
         } else {
+            self.drop_slots(steps);
             self.scope.clone_from(&bindings);
         }
         steps.push(Step::Project { exprs, append });
@@ -1015,6 +1045,7 @@ impl Planner<'_> {
             steps.push(Step::Filter(self.condition(&filter)?));
         }
         if append {
+            self.drop_slots(steps);
             steps.push(Step::Cut(old));
         }
         self.scope = bindings;
@@ -1102,6 +1133,7 @@ impl Planner<'_> {
                 kind,
             });
         }
+        self.drop_slots(steps);
         let outer = std::mem::replace(&mut self.scope, group_scope);
         for (item, expr) in items.iter().zip(&rewritten) {
             let (expr, kind) = self

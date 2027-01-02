@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- `UNWIND` of a variable copied the whole list for each of its items, and `x IN $list`, `list[i]` and `$map.key` copied the list or map each time. Long lists took far too long.
+
 ## [0.3.1] - 2026-12-31
 
 ### Fixed
