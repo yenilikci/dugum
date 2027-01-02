@@ -3208,6 +3208,14 @@ fn a_query_stops_when_it_needs_too_much_memory() {
         let steps = format!(" WITH {step} AS x").repeat(40);
         format!("WITH {start} AS x{steps} RETURN 1")
     };
+    // Values that are in memory at once, each of them small enough.
+    let names: Vec<_> = (0..28).map(|i| format!("UNWIND [x] AS a{i}")).collect();
+    let unwound = format!(
+        "WITH replace($t, 'a', 'aaaaaaaaaa') AS x {} RETURN 1",
+        names.join(" ")
+    );
+    let nested = ["[replace($t, 'a', 'aaaaaa'), "; 45].concat() + "1" + &"]".repeat(45);
+    let nested = format!("RETURN size({nested})");
     let limits = |memory| {
         let mut limits = Limits::default();
         limits.memory = Some(memory);
@@ -3236,8 +3244,13 @@ fn a_query_stops_when_it_needs_too_much_memory() {
         "UNWIND range(1, 300) AS i WITH i, max($t) AS most RETURN count(most)",
         "UNWIND range(1, 300) AS i WITH i, min($t) AS least RETURN count(least)",
         "UNWIND range(1, 300) AS i WITH i, $t AS t MERGE (n:Hub) RETURN count(t)",
+        &unwound,
+        &vec!["RETURN $t + $t + $t AS x"; 90].join(" UNION ALL "),
+        &nested,
+        "RETURN size([i IN range(1, 500) | {a: i}])",
         // Only the answer has the properties of a node.
         "MATCH (n:Big) UNWIND range(1, 300) AS i RETURN n",
+        "MATCH (n:Big) RETURN [i IN range(1, 300) | n] AS l",
     ] {
         match database.run_within(limits(200_000), query, &parameters) {
             Err(Error::Query(error)) => assert_eq!(error.code, "MemoryLimit", "{query}"),
@@ -3251,6 +3264,8 @@ fn a_query_stops_when_it_needs_too_much_memory() {
         "UNWIND range(1, 300) AS i WITH i ORDER BY i WITH i ORDER BY -i WITH i ORDER BY i \
          WITH i ORDER BY -i WITH i ORDER BY i WITH i ORDER BY -i RETURN count(i)",
         "UNWIND range(1, 300) AS i MERGE (n:N {i: i}) MERGE (m:N {i: i}) RETURN count(n)",
+        "UNWIND range(1, 300) AS i WITH i, $t + toString(i + 100) AS t RETURN toInteger(right(max(t), 3)) - 100",
+        "UNWIND range(1, 300) AS i WITH i, $t + toString(401 - i) AS t RETURN toInteger(right(min(t), 3)) + 199",
     ] {
         let answer = database.run_within(limits(120_000), query, &parameters);
         let answer = answer.unwrap_or_else(|error| panic!("{query}: {error}"));

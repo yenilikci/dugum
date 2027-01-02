@@ -105,10 +105,15 @@ impl Relationship {
 }
 
 fn map_size(map: &BTreeMap<String, Value>) -> usize {
-    let entries = map.iter();
-    entries
-        .map(|(name, value)| size_of::<String>() + name.len() + value.size())
-        .sum()
+    // Even a single entry takes the room of a whole node of the tree, which has 11.
+    let free = if map.is_empty() {
+        0
+    } else {
+        11_usize.saturating_sub(map.len())
+    };
+    let entries = map.iter().map(|(name, value)| name.len() + value.size());
+    let names = (map.len() + free) * size_of::<String>();
+    names + free * size_of::<Value>() + entries.sum::<usize>()
 }
 
 impl Value {

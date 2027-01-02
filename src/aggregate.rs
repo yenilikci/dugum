@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::slice::from_ref;
 
 use crate::dense::QuickSet;
 use crate::error::{ErrorKind, Result, failed};
@@ -80,7 +81,7 @@ impl Accumulator {
         }
     }
 
-    /// Counts what it holds on to with `watch`, but leaves it to the caller to look at that.
+    /// Fails if `watch` has no room for what it holds on to.
     pub(crate) fn add(
         &mut self,
         value: Value,
@@ -101,7 +102,7 @@ impl Accumulator {
             if !seen.insert(&value) {
                 return Ok(());
             }
-            watch.hold(std::slice::from_ref(&value));
+            watch.hold(from_ref(&value))?;
         }
         self.count += 1;
         match self.kind {
@@ -129,26 +130,34 @@ impl Accumulator {
             }
             AggregateKind::Least => {
                 if self.value.is_null() || value.order(&self.value).is_lt() {
-                    watch.hold(std::slice::from_ref(&value));
-                    self.value = value;
+                    self.replace(value, watch)?;
                 }
             }
             AggregateKind::Greatest => {
                 if self.value.is_null() || value.order(&self.value).is_gt() {
-                    watch.hold(std::slice::from_ref(&value));
-                    self.value = value;
+                    self.replace(value, watch)?;
                 }
             }
             AggregateKind::Collect => {
-                watch.hold(std::slice::from_ref(&value));
+                watch.hold(from_ref(&value))?;
                 self.items.push(value);
             }
             AggregateKind::PercentileContinuous | AggregateKind::PercentileDiscrete => {
                 number("percentile", &value)?;
-                watch.hold(std::slice::from_ref(&value));
+                watch.hold(from_ref(&value))?;
                 self.items.push(value);
             }
         }
+        Ok(())
+    }
+
+    /// Keeps a new least or greatest value.
+    fn replace(&mut self, value: Value, watch: &Watch<'_>) -> Result<()> {
+        if !self.value.is_null() {
+            watch.let_go(from_ref(&self.value));
+        }
+        watch.hold(from_ref(&value))?;
+        self.value = value;
         Ok(())
     }
 

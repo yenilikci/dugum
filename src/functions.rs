@@ -146,13 +146,13 @@ static FUNCTIONS: &[Function] = functions! {
         // The result can be as long as both together, multiplied.
         let more = to.len().saturating_sub(from.len());
         if more > 0 {
-            engine.graph.watch.fit(text.matches(from).count().saturating_mul(more))?;
+            engine.graph.watch.room(text.matches(from).count().saturating_mul(more))?;
         }
         Ok(text.replace(from, to).into())
     };
     "split" 2..=2, [Kind::Text] => List: |engine, a| {
         let parts = text("split", &a[0])?.split(text("split", &a[1])?);
-        engine.graph.watch.fit(parts.clone().count().saturating_mul(size_of::<Value>()))?;
+        engine.graph.watch.room(parts.clone().count().saturating_mul(size_of::<Value>()))?;
         Ok(parts.collect::<Vec<_>>().into())
     };
     "substring" 2..=3, [Kind::Text] => Text: |_, a| {
@@ -418,7 +418,7 @@ fn range(engine: &Engine<'_>, arguments: &[Value]) -> Result<Value> {
     engine
         .graph
         .watch
-        .fit(steps.saturating_mul(size_of::<Value>()))?;
+        .room(steps.saturating_mul(size_of::<Value>()))?;
     let numbers = std::iter::successors(Some(start), |i| i.checked_add(step));
     let inside = |i: &i64| if step > 0 { *i <= end } else { *i >= end };
     Ok(Value::List(

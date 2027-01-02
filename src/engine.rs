@@ -2,6 +2,7 @@
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::slice::from_ref;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::aggregate::Accumulator;
@@ -140,7 +141,9 @@ impl<'t> Engine<'t> {
     fn run_all(&mut self, plan: &Plan) -> Result<Vec<Row>> {
         let mut rows = Vec::new();
         for steps in &plan.parts {
-            rows.extend(self.part(steps)?);
+            let part = self.part(steps)?;
+            part.iter().try_for_each(|row| self.graph.watch.hold(row))?;
+            rows.extend(part);
             self.graph.watch.keep(rows.len())?;
         }
         if plan.columns.is_empty() {
@@ -153,12 +156,11 @@ impl<'t> Engine<'t> {
                 trace.add(plan, rows.len());
             }
         }
-        let count = rows.len();
+        // Counts them again, now with all that is in them.
+        self.graph.watch.release(0);
         for value in rows.iter_mut().flatten() {
             self.graph.watch.tick()?;
             self.fill(value)?;
-            self.graph.watch.hold(std::slice::from_ref(value));
-            self.graph.watch.keep(count)?;
         }
         if plan.writes {
             for id in &self.deleted_nodes {
@@ -421,6 +423,9 @@ impl<'t> Engine<'t> {
             Stage::Match(pattern, optional) => {
                 let mut empty = *optional;
                 let spare = optional.then(|| row.clone());
+                let held = self.graph.watch.held();
+                self.graph.watch.hold(&row)?;
+                let size = self.graph.watch.held() - held;
                 let group = match &*rest {
                     [Stage::Group(groups)] => Some((groups.keys, groups.aggregates)),
                     _ => None,
@@ -445,6 +450,8 @@ impl<'t> Engine<'t> {
                         rest => self.push(rest, pattern.copy(row)),
                     }
                 })?;
+                let held = self.graph.watch.held();
+                self.graph.watch.release(held.saturating_sub(size));
                 match spare {
                     Some(mut row) if empty => {
                         if let Some(trace) = &self.trace {
@@ -467,6 +474,10 @@ impl<'t> Engine<'t> {
                     Value::Null => return Ok(true),
                     other => vec![other],
                 };
+                let held = self.graph.watch.held();
+                self.graph.watch.hold(&row)?;
+                self.graph.watch.hold(&items)?;
+                let size = self.graph.watch.held() - held;
                 for item in items {
                     let mut row = row.clone();
                     row.push(item);
@@ -474,6 +485,8 @@ impl<'t> Engine<'t> {
                         return Ok(false);
                     }
                 }
+                let held = self.graph.watch.held();
+                self.graph.watch.release(held.saturating_sub(size));
                 Ok(true)
             }
             Stage::Project(exprs, append) => {
@@ -486,7 +499,7 @@ impl<'t> Engine<'t> {
             }
             Stage::Distinct(seen) => {
                 if seen.insert(Key(row.clone())) {
-                    self.graph.watch.hold(&row);
+                    self.graph.watch.hold(&row)?;
                     self.graph.watch.keep(seen.len())?;
                     self.push(rest, row)
                 } else {
@@ -521,12 +534,14 @@ impl<'t> Engine<'t> {
             }
             Stage::Call(procedure, arguments, results) => {
                 let mut values = Vec::with_capacity(arguments.len());
+                let held = self.graph.watch.held();
                 for argument in *arguments {
                     let mut value = self.eval(argument, &mut row)?;
                     self.fill(&mut value)?;
                     values.push(value);
                 }
                 let found = procedure.call(values)?;
+                self.graph.watch.release(held);
                 if procedure.outputs.is_empty() {
                     return self.push(rest, row);
                 }
@@ -545,7 +560,7 @@ impl<'t> Engine<'t> {
                 self.push_counted(rest, row)
             }
             Stage::Rows(rows) => {
-                self.graph.watch.hold(&row);
+                self.graph.watch.hold(&row)?;
                 rows.push(row);
                 self.graph.watch.keep(rows.len())?;
                 Ok(true)
@@ -580,11 +595,12 @@ impl<'t> Engine<'t> {
     fn sort(&self, rows: Vec<Row>, keys: &[(Expr, bool)]) -> Result<Vec<Row>> {
         let mut keyed = Vec::with_capacity(rows.len());
         for mut row in rows {
-            let values = keys.iter().map(|(key, _)| self.eval(key, &mut row));
-            let values = values.collect::<Result<Vec<_>>>()?;
-            self.graph.watch.hold(&values);
-            keyed.push((values, row));
-            self.graph.watch.keep(keyed.len())?;
+            let values = keys.iter().map(|(key, _)| {
+                let value = self.eval(key, &mut row)?;
+                self.graph.watch.hold(from_ref(&value))?;
+                Ok(value)
+            });
+            keyed.push((values.collect::<Result<Vec<_>>>()?, row));
         }
         keyed.sort_by(|(a, _), (b, _)| {
             let orders = a.iter().zip(b).zip(keys).map(|((a, b), (_, descending))| {
@@ -625,23 +641,25 @@ impl<'t> Engine<'t> {
         self.graph.name(record.kind)
     }
 
-    /// Reads the nodes and relationships in a value, which until now are only ids.
+    /// Reads the nodes and relationships in a value, which until now are only ids, and counts
+    /// what is in the value.
     fn fill(&self, value: &mut Value) -> Result<()> {
         match value {
-            Value::Node(node) => self.fill_node(node),
-            Value::Relationship(relationship) => self.fill_relationship(relationship),
+            Value::Node(node) => self.fill_node(node)?,
+            Value::Relationship(relationship) => self.fill_relationship(relationship)?,
             Value::Path(path) => {
                 path.nodes
                     .iter_mut()
                     .try_for_each(|node| self.fill_node(node))?;
                 path.relationships
                     .iter_mut()
-                    .try_for_each(|r| self.fill_relationship(r))
+                    .try_for_each(|r| self.fill_relationship(r))?;
             }
-            Value::List(items) => items.iter_mut().try_for_each(|item| self.fill(item)),
-            Value::Map(map) => map.values_mut().try_for_each(|item| self.fill(item)),
-            _ => Ok(()),
+            Value::List(items) => return items.iter_mut().try_for_each(|item| self.fill(item)),
+            Value::Map(map) => return map.values_mut().try_for_each(|item| self.fill(item)),
+            _ => {}
         }
+        self.graph.watch.hold(from_ref(value))
     }
 
     fn fill_node(&self, node: &mut crate::Node) -> Result<()> {
@@ -683,7 +701,10 @@ impl<'t> Engine<'t> {
                     let old = merged.len();
                     self.check_merge(pattern, &row)?;
                     self.matches(pattern, row.clone(), &mut |row| {
-                        merged.push(pattern.copy(row));
+                        let row = pattern.copy(row);
+                        self.graph.watch.hold(&row)?;
+                        merged.push(row);
+                        self.graph.watch.keep(merged.len())?;
                         Ok(true)
                     })?;
                     let changes = if merged.len() == old {
@@ -691,14 +712,12 @@ impl<'t> Engine<'t> {
                         row.resize(pattern.width, Value::Null);
                         self.create(pattern, &mut row)?;
                         self.graph.forget_routes();
+                        self.graph.watch.hold(&row)?;
                         merged.push(row);
                         on_create
                     } else {
                         on_match
                     };
-                    merged[old..]
-                        .iter()
-                        .for_each(|row| self.graph.watch.hold(row));
                     self.graph.watch.keep(merged.len())?;
                     for row in &mut merged[old..] {
                         self.apply(changes, row)?;
@@ -1202,7 +1221,8 @@ impl<'p> Groups<'p> {
             return *place;
         }
         let accumulators = self.aggregates.iter().map(Accumulator::new).collect();
-        engine.graph.watch.hold(&key.0);
+        // The caller looks whether it is too much.
+        let _ = engine.graph.watch.hold(&key.0);
         self.found.push((key.0.clone(), accumulators));
         self.places.insert(key, self.found.len() - 1);
         self.found.len() - 1

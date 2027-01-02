@@ -1,11 +1,11 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::slice::from_ref;
 
 use crate::ast::{Operator, Quantifier};
 use crate::engine::{Engine, Row};
 use crate::error::{Error, ErrorKind, Result, failed};
 use crate::functions::{not_a_map, number};
-use crate::limits::Watch;
 use crate::plan::Expr;
 use crate::temporal;
 use crate::value::Value;
@@ -22,15 +22,7 @@ impl Engine<'_> {
             Expr::Parameter(name) => self.parameter(name)?.clone(),
             Expr::Slot(slot) => row[*slot].clone(),
             Expr::List(items) => Value::List(self.eval_all(items, row)?),
-            Expr::Map(entries) => {
-                let mut size = 0;
-                let entries = entries.iter().map(|(name, value)| {
-                    let value = self.eval(value, row)?;
-                    self.graph.watch.grow(&mut size, &value)?;
-                    Ok((name.clone(), value))
-                });
-                Value::Map(entries.collect::<Result<_>>()?)
-            }
+            Expr::Map(entries) => self.map(entries, row)?,
             Expr::Property(inner, name) => match &**inner {
                 Expr::Slot(slot) => self.property(&row[*slot], name)?,
                 inner => self.property(&*self.look(inner, row)?, name)?,
@@ -109,34 +101,11 @@ impl Engine<'_> {
             }
             Expr::Call(function, arguments) => {
                 let value = function.call(self, &self.eval_all(arguments, row)?)?;
-                self.graph.watch.grow(&mut 0, &value)?;
+                self.graph.watch.check(&value)?;
                 value
             }
             Expr::Comprehension { list, test, result } => {
-                let Some(items) = self.list(list, row)? else {
-                    return Ok(Value::Null);
-                };
-                let mut results = Vec::new();
-                let mut size = 0;
-                for item in items {
-                    self.graph.watch.tick()?;
-                    let value = Self::with_item(item, row, |row| {
-                        if let Some(test) = test
-                            && self.truth(test, row)? != Some(true)
-                        {
-                            return Ok(None);
-                        }
-                        match result {
-                            Some(result) => self.eval(result, row).map(Some),
-                            None => Ok(row.last().cloned()),
-                        }
-                    })?;
-                    if let Some(value) = value {
-                        self.graph.watch.grow(&mut size, &value)?;
-                        results.push(value);
-                    }
-                }
-                Value::List(results)
+                self.comprehension(list, test.as_deref(), result.as_deref(), row)?
             }
             Expr::Quantified {
                 quantifier,
@@ -147,6 +116,8 @@ impl Engine<'_> {
                     return Ok(Value::Null);
                 };
                 let (mut yes, mut no, mut unknown) = (0, 0, 0);
+                let held = self.graph.watch.held();
+                self.graph.watch.hold(&items)?;
                 for item in items {
                     self.graph.watch.tick()?;
                     match Self::with_item(item, row, |row| self.truth(test, row))? {
@@ -155,6 +126,7 @@ impl Engine<'_> {
                         None => unknown += 1,
                     }
                 }
+                self.graph.watch.release(held);
                 from_truth(match quantifier {
                     Quantifier::All if no > 0 => Some(false),
                     Quantifier::Any if yes > 0 => Some(true),
@@ -176,13 +148,14 @@ impl Engine<'_> {
             }
             Expr::PatternComprehension { pattern, result } => {
                 let mut results = Vec::new();
-                let mut size = 0;
+                let held = self.graph.watch.held();
                 self.matches(pattern, row.clone(), &mut |row| {
                     let value = self.eval(result, row)?;
-                    self.graph.watch.grow(&mut size, &value)?;
+                    self.graph.watch.hold(from_ref(&value))?;
                     results.push(value);
                     Ok(true)
                 })?;
+                self.graph.watch.release(held);
                 Value::List(results)
             }
             Expr::Exists(parts) => {
@@ -193,6 +166,57 @@ impl Engine<'_> {
                 Value::Boolean(found)
             }
         })
+    }
+
+    // These are apart because a larger [`Self::eval`] is slower for all expressions.
+
+    #[inline(never)]
+    fn map(&self, entries: &[(String, Expr)], row: &mut Row) -> Result<Value> {
+        let held = self.graph.watch.held();
+        let entries = entries.iter().map(|(name, value)| {
+            let value = self.eval(value, row)?;
+            self.graph.watch.hold(from_ref(&value))?;
+            Ok((name.clone(), value))
+        });
+        let map = Value::Map(entries.collect::<Result<_>>()?);
+        self.graph.watch.release(held);
+        Ok(map)
+    }
+
+    #[inline(never)]
+    fn comprehension(
+        &self,
+        list: &Expr,
+        test: Option<&Expr>,
+        result: Option<&Expr>,
+        row: &mut Row,
+    ) -> Result<Value> {
+        let Some(items) = self.list(list, row)? else {
+            return Ok(Value::Null);
+        };
+        let mut results = Vec::new();
+        let held = self.graph.watch.held();
+        self.graph.watch.hold(&items)?;
+        for item in items {
+            self.graph.watch.tick()?;
+            let value = Self::with_item(item, row, |row| {
+                if let Some(test) = test
+                    && self.truth(test, row)? != Some(true)
+                {
+                    return Ok(None);
+                }
+                match result {
+                    Some(result) => self.eval(result, row).map(Some),
+                    None => Ok(row.last().cloned()),
+                }
+            })?;
+            if let Some(value) = value {
+                self.graph.watch.hold(from_ref(&value))?;
+                results.push(value);
+            }
+        }
+        self.graph.watch.release(held);
+        Ok(Value::List(results))
     }
 
     /// The same as [`Self::eval`], without a copy of what is there already. A list can be
@@ -212,13 +236,15 @@ impl Engine<'_> {
         if !self.graph.watch.measures() {
             return exprs.iter().map(|expr| self.eval(expr, row)).collect();
         }
-        let mut size = 0;
+        let held = self.graph.watch.held();
         let values = exprs.iter().map(|expr| {
             let value = self.eval(expr, row)?;
-            self.graph.watch.grow(&mut size, &value)?;
+            self.graph.watch.hold(from_ref(&value))?;
             Ok(value)
         });
-        values.collect()
+        let values = values.collect();
+        self.graph.watch.release(held);
+        values
     }
 
     /// The value of a condition; `None` is null.
@@ -343,24 +369,26 @@ impl Engine<'_> {
             Operator::In => return self.is_in(a, b, row),
             _ => {}
         }
-        let (a, b) = (self.eval(a, row)?, self.eval(b, row)?);
-        match operator {
-            Operator::StartsWith | Operator::EndsWith | Operator::Contains => Ok(match (&a, &b) {
-                (Value::String(a), Value::String(b)) => Value::Boolean(match operator {
-                    Operator::StartsWith => a.starts_with(b.as_str()),
-                    Operator::EndsWith => a.ends_with(b.as_str()),
-                    _ => a.contains(b.as_str()),
-                }),
-                _ => Value::Null,
-            }),
-            Operator::Add
-            | Operator::Subtract
-            | Operator::Multiply
-            | Operator::Divide
-            | Operator::Remainder
-            | Operator::Power => calculate(&self.graph.watch, operator, a, b),
-            _ => Ok(from_truth(compare(operator, &a, &b))),
+        if self.graph.watch.measures() {
+            return self.measured(operator, a, b, row);
         }
+        let (a, b) = (self.eval(a, row)?, self.eval(b, row)?);
+        operate(operator, a, b)
+    }
+
+    /// The same with a limit for the memory: the first value counts while the second is
+    /// computed, and there has to be room for the result.
+    #[cold]
+    #[inline(never)]
+    fn measured(&self, operator: Operator, a: &Expr, b: &Expr, row: &mut Row) -> Result<Value> {
+        let a = self.eval(a, row)?;
+        let held = self.graph.watch.held();
+        self.graph.watch.hold(from_ref(&a))?;
+        let b = self.eval(b, row)?;
+        self.graph.watch.release(held);
+        let value = operate(operator, a, b)?;
+        self.graph.watch.check(&value)?;
+        Ok(value)
     }
 
     #[inline(never)]
@@ -467,33 +495,49 @@ fn slice(list: Value, from: Option<Value>, to: Option<Value>) -> Result<Value> {
     Ok(Value::List(items))
 }
 
-fn calculate(watch: &Watch<'_>, operator: Operator, a: Value, b: Value) -> Result<Value> {
+#[inline]
+fn operate(operator: Operator, a: Value, b: Value) -> Result<Value> {
+    match operator {
+        Operator::StartsWith | Operator::EndsWith | Operator::Contains => Ok(match (&a, &b) {
+            (Value::String(a), Value::String(b)) => Value::Boolean(match operator {
+                Operator::StartsWith => a.starts_with(b.as_str()),
+                Operator::EndsWith => a.ends_with(b.as_str()),
+                _ => a.contains(b.as_str()),
+            }),
+            _ => Value::Null,
+        }),
+        Operator::Add
+        | Operator::Subtract
+        | Operator::Multiply
+        | Operator::Divide
+        | Operator::Remainder
+        | Operator::Power => calculate(operator, a, b),
+        _ => Ok(from_truth(compare(operator, &a, &b))),
+    }
+}
+
+fn calculate(operator: Operator, a: Value, b: Value) -> Result<Value> {
     if operator == Operator::Add {
-        // Only these get larger than the two values they are made of.
-        let grown = |value: Value| {
-            watch.grow(&mut 0, &value)?;
-            Ok(value)
-        };
         match (a, b) {
             (Value::Null, _) | (_, Value::Null) => return Ok(Value::Null),
             (Value::List(mut a), Value::List(b)) => {
                 a.extend(b);
-                return grown(Value::List(a));
+                return Ok(Value::List(a));
             }
             (Value::List(mut a), b) => {
                 a.push(b);
-                return grown(Value::List(a));
+                return Ok(Value::List(a));
             }
             (a, Value::List(mut b)) => {
                 b.insert(0, a);
-                return grown(Value::List(b));
+                return Ok(Value::List(b));
             }
-            (Value::String(a), Value::String(b)) => return grown(Value::String(a + &b)),
+            (Value::String(a), Value::String(b)) => return Ok(Value::String(a + &b)),
             (Value::String(a), b @ (Value::Integer(_) | Value::Float(_))) => {
-                return grown(Value::String(format!("{a}{b}")));
+                return Ok(Value::String(format!("{a}{b}")));
             }
             (a @ (Value::Integer(_) | Value::Float(_)), Value::String(b)) => {
-                return grown(Value::String(format!("{a}{b}")));
+                return Ok(Value::String(format!("{a}{b}")));
             }
             (a, b) => return arithmetic(operator, &a, &b),
         }

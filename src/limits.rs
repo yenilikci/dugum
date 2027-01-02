@@ -22,9 +22,9 @@ pub struct Limits {
     /// How many rows it may keep in memory at once. Groups and the values that `collect`
     /// and `DISTINCT` keep count like rows.
     pub rows: Option<usize>,
-    /// About how many bytes the values in these rows may take, and how many each value may
-    /// take that it computes. What it changes in the graph does not count. While it works, the
-    /// program can need a few times as much.
+    /// About how many bytes its rows and values may take in memory at once. What it changes
+    /// in the graph does not count. This is no exact bound: leave room for a few times as
+    /// much.
     pub memory: Option<usize>,
 }
 
@@ -43,7 +43,7 @@ pub(crate) struct Watch<'a> {
     end: Option<Instant>,
     bounds: Bounds<'a>,
     ticks: Cell<u32>,
-    /// How many bytes the values take that it keeps. Stays 0 without a limit for them.
+    /// How many bytes the values take that are in memory now. Stays 0 without a limit for them.
     held: Cell<usize>,
 }
 
@@ -111,7 +111,7 @@ impl<'a> Watch<'a> {
                 let message = format!("the query keeps more than {most} rows in memory");
                 Err(failed(ErrorKind::LimitExceeded, "RowLimit", message))
             }
-            _ => self.fit(self.held.get()),
+            _ => self.room(0),
         }
     }
 
@@ -121,54 +121,59 @@ impl<'a> Watch<'a> {
         self.bounds.limits.memory.is_some()
     }
 
-    /// Fails if a query may not have this many bytes in memory.
+    /// Fails if a query may not have this many bytes more in memory.
     #[inline]
-    pub(crate) fn fit(&self, size: usize) -> Result<()> {
+    pub(crate) fn room(&self, size: usize) -> Result<()> {
         match self.bounds.limits.memory {
-            Some(most) if size > most => Err(too_large(most)),
+            Some(most) if self.held.get().saturating_add(size) > most => Err(too_large(most)),
             _ => Ok(()),
         }
     }
 
-    /// Adds the size of a value to that of the others it goes with. Fails if they get too
-    /// large together.
+    /// Fails if there is no room for a value that was just computed.
     #[inline]
-    pub(crate) fn grow(&self, size: &mut usize, value: &Value) -> Result<()> {
+    pub(crate) fn check(&self, value: &Value) -> Result<()> {
         if self.measures() {
-            self.grow_by(size, value)
+            self.room(value.size())
         } else {
             Ok(())
         }
     }
 
-    /// Apart from [`Self::grow`] for the same reason as [`Self::count`].
-    #[cold]
-    #[inline(never)]
-    fn grow_by(&self, size: &mut usize, value: &Value) -> Result<()> {
-        *size = size.saturating_add(value.size());
-        self.fit(*size)
-    }
-
-    /// Counts values that the query keeps. [`Self::keep`] looks whether they are too many.
+    /// Counts values that stay in memory for now. Fails if they are too many.
     #[inline]
-    pub(crate) fn hold(&self, values: &[Value]) {
+    pub(crate) fn hold(&self, values: &[Value]) -> Result<()> {
         if self.measures() {
-            self.hold_all(values);
+            self.hold_all(values)
+        } else {
+            Ok(())
         }
     }
 
+    /// Apart from [`Self::hold`] for the same reason as [`Self::count`].
     #[cold]
     #[inline(never)]
-    fn hold_all(&self, values: &[Value]) {
+    fn hold_all(&self, values: &[Value]) -> Result<()> {
         let size = values.iter().map(Value::size).sum();
         self.held.set(self.held.get().saturating_add(size));
+        self.room(0)
+    }
+
+    /// The opposite of [`Self::hold`], for values that are not the last ones it counted.
+    /// Otherwise [`Self::release`] is quicker.
+    #[inline]
+    pub(crate) fn let_go(&self, values: &[Value]) {
+        if self.measures() {
+            let size = values.iter().map(Value::size).sum();
+            self.held.set(self.held.get().saturating_sub(size));
+        }
     }
 
     pub(crate) fn held(&self) -> usize {
         self.held.get()
     }
 
-    /// Goes back to what [`Self::held`] was before the query kept the values that are gone.
+    /// Goes back to what [`Self::held`] was before the values that are gone.
     pub(crate) fn release(&self, held: usize) {
         self.held.set(held);
     }
