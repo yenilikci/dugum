@@ -11,11 +11,12 @@ use crate::codec::{
 };
 use crate::count::{Counter, Follow};
 use crate::dense::Hop;
-use crate::engine::{Engine, Row};
+use crate::engine::Engine;
 use crate::error::Result;
 use crate::eval::wrong_type;
 use crate::explain::{Line, arrow, count, node};
 use crate::plan::{Aggregate, AggregateKind, Expr, NodePattern, Pattern, RelationshipPattern};
+use crate::row::{Row, Slot};
 use crate::store::{Direction, Graph, Index};
 use crate::value::{Name, Node, Path, Relationship, Value};
 
@@ -214,7 +215,7 @@ impl Engine<'_> {
             self.trace_search(pattern, &shared, None, &[Some(0)])?;
             return Ok(true);
         };
-        row.resize(pattern.width, Value::Null);
+        row.resize(pattern.width, Slot::NULL);
         let walks = vec![Vec::new(); pattern.relationships.len()];
         let tail = group.and_then(|(keys, aggregates)| {
             let tail = route
@@ -224,7 +225,7 @@ impl Engine<'_> {
         });
         let counter = tail.map(|tail| {
             for slot in &tail.slots {
-                row[*slot] = Value::Boolean(true);
+                row[*slot] = Value::Boolean(true).into();
             }
             let follows = &route.follows[tail.first..];
             Counter::new(&self.graph, follows, pattern.nodes.len(), tail.end)
@@ -477,7 +478,7 @@ impl Engine<'_> {
         let left = (route.starts / GIVE_UP).saturating_add(most.saturating_mul(2));
 
         let mut row = row.clone();
-        row.resize(pattern.width, Value::Null);
+        row.resize(pattern.width, Slot::NULL);
         let known: Vec<bool> = pattern.nodes.iter().map(|n| n.bound).collect();
         let open: Vec<usize> = (0..pattern.relationships.len()).collect();
         let unknown = unknown_slots(pattern, &known, &open);
@@ -840,7 +841,7 @@ fn has_all_bound(pattern: &Pattern, row: &Row) -> Result<bool> {
             .filter(|r| r.bound)
             .map(|r| (r.slot, false)),
     ) {
-        match &row[slot] {
+        match &*row[slot] {
             // An OPTIONAL MATCH left it empty.
             Value::Null => return Ok(false),
             Value::Node(_) if is_node => {}
@@ -1276,7 +1277,7 @@ impl<'a, 't> Search<'a, 't> {
             return Ok(true);
         };
         for (node, id) in self.pattern.nodes.iter().zip(&mut counter.nodes) {
-            if let Value::Node(node) = &self.row[node.slot] {
+            if let Value::Node(node) = &*self.row[node.slot] {
                 *id = node.id;
             }
         }
@@ -1301,7 +1302,7 @@ impl<'a, 't> Search<'a, 't> {
     }
 
     fn node(&self, node: usize) -> u64 {
-        match &self.row[self.pattern.nodes[node].slot] {
+        match &*self.row[self.pattern.nodes[node].slot] {
             Value::Node(node) => node.id,
             // Every node is in the row before a move starts from it.
             _ => u64::MAX,
@@ -1361,7 +1362,7 @@ impl<'a, 't> Search<'a, 't> {
                     });
                 }
             }
-            self.row[slot] = Value::Path(Box::new(value));
+            self.row[slot] = Value::Path(Box::new(value)).into();
         }
         if self.passes(&self.route.last_tests)? {
             if let Some([.., end]) = self.tally.as_deref_mut() {
@@ -1375,7 +1376,7 @@ impl<'a, 't> Search<'a, 't> {
 
     fn expand_once(&mut self, expand: &Expand<'_>, from: u64) -> Result<bool> {
         let slot = self.pattern.relationships[expand.relationship].slot;
-        let bound = match &self.row[slot] {
+        let bound = match &*self.row[slot] {
             Value::Relationship(r) if self.pattern.relationships[expand.relationship].bound => {
                 Some(r.id)
             }
@@ -1423,7 +1424,7 @@ impl<'a, 't> Search<'a, 't> {
         let old = self.used.len();
         let mut walk: Vec<Hop> = Vec::new();
         let mut levels = Vec::new();
-        if least == 0 && !self.land_far(expand, &walk, from, bound.as_ref())? {
+        if least == 0 && !self.land_far(expand, &walk, from, bound.as_deref())? {
             return Ok(false);
         }
         if most != Some(0) {
@@ -1444,7 +1445,7 @@ impl<'a, 't> Search<'a, 't> {
             walk.push(hop);
             self.used.push(hop.relationship);
             let length = walk.len() as u64;
-            if length >= least && !self.land_far(expand, &walk, hop.to, bound.as_ref())? {
+            if length >= least && !self.land_far(expand, &walk, hop.to, bound.as_deref())? {
                 self.used.truncate(old);
                 return Ok(false);
             }
@@ -1500,7 +1501,7 @@ impl<'a, 't> Search<'a, 't> {
         if bound.is_some_and(|bound| bound.equals(&list) != Some(true)) {
             return Ok(true);
         }
-        self.row[self.pattern.relationships[expand.relationship].slot] = list;
+        self.row[self.pattern.relationships[expand.relationship].slot] = list.into();
         self.walks[expand.relationship] = walk;
         self.land(expand, to)
     }
@@ -1535,7 +1536,7 @@ impl<'a, 't> Search<'a, 't> {
         types: Option<&[u32]>,
     ) -> Result<bool> {
         let pattern = &self.pattern.relationships[relationship];
-        let Value::Relationship(bound) = &self.row[pattern.slot] else {
+        let Value::Relationship(bound) = &*self.row[pattern.slot] else {
             return Ok(true);
         };
         let Relationship { id, start, end, .. } = **bound;
@@ -1556,8 +1557,8 @@ impl<'a, 't> Search<'a, 't> {
             if pattern.from == pattern.to && from != to {
                 continue;
             }
-            self.row[self.pattern.nodes[pattern.from].slot] = Value::node(from);
-            self.row[self.pattern.nodes[pattern.to].slot] = Value::node(to);
+            self.row[self.pattern.nodes[pattern.from].slot] = Value::node(from).into();
+            self.row[self.pattern.nodes[pattern.to].slot] = Value::node(to).into();
             self.walks[relationship] = vec![Hop {
                 relationship: id,
                 start,
@@ -1586,18 +1587,18 @@ struct Expand<'a> {
 }
 
 /// Uses the memory of the node that was there before, as this runs for every step.
-fn put_node(value: &mut Value, id: u64) {
-    match value {
-        Value::Node(node) => node.id = id,
-        value => *value = Value::node(id),
+fn put_node(slot: &mut Slot, id: u64) {
+    match slot {
+        Slot::Own(Value::Node(node)) => node.id = id,
+        slot => *slot = Slot::Own(Value::node(id)),
     }
 }
 
 /// Like [`put_node`].
-fn put_relationship(value: &mut Value, hop: &Hop) {
-    match value {
-        Value::Relationship(old) => **old = to_relationship(hop),
-        value => *value = Value::Relationship(Box::new(to_relationship(hop))),
+fn put_relationship(slot: &mut Slot, hop: &Hop) {
+    match slot {
+        Slot::Own(Value::Relationship(old)) => **old = to_relationship(hop),
+        slot => *slot = Slot::Own(Value::Relationship(Box::new(to_relationship(hop)))),
     }
 }
 

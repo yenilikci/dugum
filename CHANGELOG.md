@@ -10,7 +10,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
-- `UNWIND` of a variable copied the whole list for each of its items, and `x IN $list`, `list[i]` and `$map.key` copied the list or map each time. Long lists took far too long.
+- Rows no longer have a copy each of a long list: `UNWIND` copied the whole list for each of its items. `x IN $list`, `list[i]`, `list[a..b]`, `$map.key` and functions such as `size(list)` no longer copy the list or map first. Long lists took far too long.
 
 ## [0.3.1] - 2026-12-31
 

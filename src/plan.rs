@@ -13,6 +13,7 @@ use crate::ast::{self, Clause, Operator, Quantifier};
 use crate::error::{Error, ErrorKind, Result, locate, rejected};
 use crate::functions::{self, Function};
 use crate::procedure::Procedure;
+use crate::row::{Row, Slot};
 use crate::store::Direction;
 use crate::value::Value;
 
@@ -187,10 +188,10 @@ pub(crate) struct Pattern {
 
 impl Pattern {
     /// A copy of a row that fits, without what nothing can read later.
-    pub(crate) fn copy(&self, row: &[Value]) -> Vec<Value> {
+    pub(crate) fn copy(&self, row: &Row) -> Row {
         let values = row.iter().enumerate().map(|(slot, value)| {
             if self.unnamed.contains(&slot) {
-                Value::Null
+                Slot::NULL
             } else {
                 value.clone()
             }

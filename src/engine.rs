@@ -14,10 +14,9 @@ use crate::explain::Trace;
 use crate::matcher::{ByProperty, Found, InOrder, is_count, is_known, is_stored};
 use crate::plan::{Aggregate, AggregateKind, Change, Expr, Mode, Pattern, Plan, Step};
 use crate::procedure::Procedure;
+use crate::row::{Key, Row, Slot};
 use crate::store::{Direction, Graph};
-use crate::value::{Key, Value};
-
-pub(crate) type Row = Vec<Value>;
+use crate::value::Value;
 
 pub(crate) struct Engine<'t> {
     pub(crate) graph: Graph<'t>,
@@ -73,7 +72,7 @@ struct Groups<'p> {
     /// The same for the last integer with each remainder.
     recent: Vec<Option<(i64, usize)>>,
     /// In the order in which they first appeared.
-    found: Vec<(Vec<Value>, Vec<Accumulator>)>,
+    found: Vec<(Row, Vec<Accumulator>)>,
     /// How many values all accumulators hold on to.
     kept: usize,
 }
@@ -117,7 +116,7 @@ impl<'t> Engine<'t> {
     }
 
     /// Runs the whole plan and stores its changes in the transaction, or shows its steps.
-    pub(crate) fn run(mut self, plan: &Plan) -> Result<Vec<Row>> {
+    pub(crate) fn run(mut self, plan: &Plan) -> Result<Vec<Vec<Value>>> {
         if plan.mode != Mode::Run {
             self.trace = Some(Trace::default());
         }
@@ -138,11 +137,12 @@ impl<'t> Engine<'t> {
         Ok(rows)
     }
 
-    fn run_all(&mut self, plan: &Plan) -> Result<Vec<Row>> {
+    fn run_all(&mut self, plan: &Plan) -> Result<Vec<Vec<Value>>> {
         let mut rows = Vec::new();
         for steps in &plan.parts {
             let part = self.part(steps)?;
-            part.iter().try_for_each(|row| self.graph.watch.hold(row))?;
+            part.iter()
+                .try_for_each(|row| self.graph.watch.hold_row(row))?;
             rows.extend(part);
             self.graph.watch.keep(rows.len())?;
         }
@@ -158,10 +158,16 @@ impl<'t> Engine<'t> {
         }
         // Counts them again, now with all that is in them.
         self.graph.watch.release(0);
-        for value in rows.iter_mut().flatten() {
-            self.graph.watch.tick()?;
-            self.fill(value)?;
-        }
+        let rows = rows.into_iter().map(|row| {
+            let values = row.into_iter().map(|slot| {
+                self.graph.watch.tick()?;
+                let mut value = slot.into_value();
+                self.fill(&mut value)?;
+                Ok(value)
+            });
+            values.collect()
+        });
+        let rows = rows.collect::<Result<_>>()?;
         if plan.writes {
             for id in &self.deleted_nodes {
                 if !self.graph.hops(*id, Direction::Both, None)?.is_empty() {
@@ -424,7 +430,7 @@ impl<'t> Engine<'t> {
                 let mut empty = *optional;
                 let spare = optional.then(|| row.clone());
                 let held = self.graph.watch.held();
-                self.graph.watch.hold(&row)?;
+                self.graph.watch.hold_row(&row)?;
                 let size = self.graph.watch.held() - held;
                 let group = match &*rest {
                     [Stage::Group(groups)] => Some((groups.keys, groups.aggregates)),
@@ -445,7 +451,7 @@ impl<'t> Engine<'t> {
                             Ok(true)
                         }
                         [Stage::Project(exprs, false), rest @ ..] => {
-                            self.push(rest, self.eval_all(exprs, row)?)
+                            self.push(rest, self.project(exprs, row)?)
                         }
                         rest => self.push(rest, pattern.copy(row)),
                     }
@@ -457,7 +463,7 @@ impl<'t> Engine<'t> {
                         if let Some(trace) = &self.trace {
                             trace.add(*pattern, 1);
                         }
-                        row.resize(pattern.width, Value::Null);
+                        row.resize(pattern.width, Slot::NULL);
                         self.push(rest, row)
                     }
                     _ => Ok(go_on),
@@ -466,7 +472,9 @@ impl<'t> Engine<'t> {
             Stage::Unwind(list, is_last) => {
                 let list = match list {
                     // Otherwise every row would get a copy of the whole list.
-                    Expr::Slot(slot) if *is_last => std::mem::replace(&mut row[*slot], Value::Null),
+                    Expr::Slot(slot) if *is_last => {
+                        std::mem::replace(&mut row[*slot], Slot::NULL).into_value()
+                    }
                     list => self.eval(list, &mut row)?,
                 };
                 let items = match list {
@@ -475,12 +483,12 @@ impl<'t> Engine<'t> {
                     other => vec![other],
                 };
                 let held = self.graph.watch.held();
-                self.graph.watch.hold(&row)?;
+                self.graph.watch.hold_row(&row)?;
                 self.graph.watch.hold(&items)?;
                 let size = self.graph.watch.held() - held;
                 for item in items {
                     let mut row = row.clone();
-                    row.push(item);
+                    row.push(item.into());
                     if !self.push(rest, row)? {
                         return Ok(false);
                     }
@@ -490,7 +498,7 @@ impl<'t> Engine<'t> {
                 Ok(true)
             }
             Stage::Project(exprs, append) => {
-                let mut values = self.eval_all(exprs, &mut row)?;
+                let mut values = self.project(exprs, &mut row)?;
                 if *append {
                     row.extend(values);
                     values = row;
@@ -499,7 +507,7 @@ impl<'t> Engine<'t> {
             }
             Stage::Distinct(seen) => {
                 if seen.insert(Key(row.clone())) {
-                    self.graph.watch.hold(&row)?;
+                    self.graph.watch.hold_row(&row)?;
                     self.graph.watch.keep(seen.len())?;
                     self.push(rest, row)
                 } else {
@@ -547,7 +555,7 @@ impl<'t> Engine<'t> {
                 }
                 for found in found {
                     let mut row = row.clone();
-                    row.extend(results.iter().map(|place| found[*place].clone()));
+                    row.extend(results.iter().map(|place| found[*place].clone().into()));
                     if !self.push(rest, row)? {
                         return Ok(false);
                     }
@@ -560,7 +568,7 @@ impl<'t> Engine<'t> {
                 self.push_counted(rest, row)
             }
             Stage::Rows(rows) => {
-                self.graph.watch.hold(&row)?;
+                self.graph.watch.hold_row(&row)?;
                 rows.push(row);
                 self.graph.watch.keep(rows.len())?;
                 Ok(true)
@@ -686,7 +694,7 @@ impl<'t> Engine<'t> {
             Step::Create(pattern) => {
                 for row in rows {
                     self.graph.watch.tick()?;
-                    row.resize(pattern.width, Value::Null);
+                    row.resize(pattern.width, Slot::NULL);
                     self.create(pattern, row)?;
                 }
             }
@@ -702,17 +710,17 @@ impl<'t> Engine<'t> {
                     self.check_merge(pattern, &row)?;
                     self.matches(pattern, row.clone(), &mut |row| {
                         let row = pattern.copy(row);
-                        self.graph.watch.hold(&row)?;
+                        self.graph.watch.hold_row(&row)?;
                         merged.push(row);
                         self.graph.watch.keep(merged.len())?;
                         Ok(true)
                     })?;
                     let changes = if merged.len() == old {
                         let mut row = row;
-                        row.resize(pattern.width, Value::Null);
+                        row.resize(pattern.width, Slot::NULL);
                         self.create(pattern, &mut row)?;
                         self.graph.forget_routes();
-                        self.graph.watch.hold(&row)?;
+                        self.graph.watch.hold_row(&row)?;
                         merged.push(row);
                         on_create
                     } else {
@@ -782,12 +790,12 @@ impl<'t> Engine<'t> {
                     end,
                     ..crate::Relationship::default()
                 };
-                row[relationship.slot] = Value::Relationship(Box::new(new.clone()));
+                row[relationship.slot] = Value::Relationship(Box::new(new.clone())).into();
                 value.relationships.push(new);
                 value.nodes.push(to);
             }
             if let Some(slot) = path.slot {
-                row[slot] = Value::Path(Box::new(value));
+                row[slot] = Value::Path(Box::new(value)).into();
             }
         }
         Ok(())
@@ -801,7 +809,7 @@ impl<'t> Engine<'t> {
         let labels = node.labels.iter().map(|label| self.graph.make_name(label));
         let labels = labels.collect::<Result<_>>()?;
         let properties = self.new_properties(node.properties.as_ref(), row)?;
-        row[node.slot] = Value::node(self.graph.create_node(labels, properties)?);
+        row[node.slot] = Value::node(self.graph.create_node(labels, properties)?).into();
         Ok(())
     }
 
@@ -829,7 +837,7 @@ impl<'t> Engine<'t> {
     /// A null property matches nothing, so MERGE would create a new node every time.
     fn check_merge(&self, pattern: &Pattern, row: &Row) -> Result<()> {
         let mut row = row.clone();
-        row.resize(pattern.width, Value::Null);
+        row.resize(pattern.width, Slot::NULL);
         let nodes = pattern
             .nodes
             .iter()
@@ -1020,7 +1028,10 @@ impl<'p> Groups<'p> {
 
     /// Adds this many rows. The only key that there can be is `name`.
     fn add_stored(&mut self, engine: &Engine<'_>, name: &str, count: u64) {
-        let key = self.keys.iter().map(|_| Value::String(name.to_owned()));
+        let key = self
+            .keys
+            .iter()
+            .map(|_| Value::String(name.to_owned()).into());
         let place = self.place(engine, Key(key.collect()));
         for accumulator in &mut self.found[place].1 {
             accumulator.count(true, count);
@@ -1029,9 +1040,14 @@ impl<'p> Groups<'p> {
 
     fn place_of_row(&mut self, engine: &Engine<'_>, row: &mut Row) -> Result<usize> {
         Ok(if let [key] = self.keys {
+            if let Expr::Slot(slot) = key
+                && let Slot::Shared(_) = &row[*slot]
+            {
+                return Ok(self.place(engine, Key(vec![row[*slot].clone()])));
+            }
             self.place_of(engine, &engine.eval(key, row)?)
         } else {
-            self.place(engine, Key(engine.eval_all(self.keys, row)?))
+            self.place(engine, Key(engine.project(self.keys, row)?))
         })
     }
 
@@ -1119,7 +1135,7 @@ impl<'p> Groups<'p> {
             places.push(self.place_of_row(engine, row)?);
         } else {
             for id in nodes {
-                row[slot] = Value::node(*id);
+                row[slot] = Value::node(*id).into();
                 places.push(self.place_of_row(engine, row)?);
             }
         }
@@ -1137,7 +1153,7 @@ impl<'p> Groups<'p> {
         };
         if !aggregates.iter().all(is_column) {
             for (at, id) in nodes.iter().enumerate() {
-                row[slot] = Value::node(*id);
+                row[slot] = Value::node(*id).into();
                 self.add_to(place(at), engine, row, 1)?;
             }
             return Ok(());
@@ -1194,7 +1210,7 @@ impl<'p> Groups<'p> {
                 let place = if let Some(place) = self.integers.get(key) {
                     *place
                 } else {
-                    let place = self.place(engine, Key(vec![Value::Integer(*key)]));
+                    let place = self.place(engine, Key(vec![Value::Integer(*key).into()]));
                     self.integers.insert(*key, place);
                     place
                 };
@@ -1208,11 +1224,11 @@ impl<'p> Groups<'p> {
                 if let Some(place) = self.texts.get(text) {
                     return *place;
                 }
-                let place = self.place(engine, Key(vec![key.clone()]));
+                let place = self.place(engine, Key(vec![key.clone().into()]));
                 self.texts.insert(text.clone(), place);
                 place
             }
-            key => self.place(engine, Key(vec![key.clone()])),
+            key => self.place(engine, Key(vec![key.clone().into()])),
         }
     }
 
@@ -1222,7 +1238,7 @@ impl<'p> Groups<'p> {
         }
         let accumulators = self.aggregates.iter().map(Accumulator::new).collect();
         // The caller looks whether it is too much.
-        let _ = engine.graph.watch.hold(&key.0);
+        let _ = engine.graph.watch.hold_row(&key.0);
         self.found.push((key.0.clone(), accumulators));
         self.places.insert(key, self.found.len() - 1);
         self.found.len() - 1
@@ -1236,7 +1252,7 @@ impl<'p> Groups<'p> {
         }
         let rows = self.found.into_iter().map(|(mut row, accumulators)| {
             for accumulator in accumulators {
-                row.push(accumulator.finish()?);
+                row.push(accumulator.finish()?.into());
             }
             Ok(row)
         });
@@ -1253,7 +1269,7 @@ pub(crate) fn clock() -> i128 {
 }
 
 fn node_at(pattern: &Pattern, node: usize, row: &Row) -> Result<crate::Node> {
-    match &row[pattern.nodes[node].slot] {
+    match &*row[pattern.nodes[node].slot] {
         Value::Node(node) => Ok((**node).clone()),
         other => Err(wrong_type("a node", other)),
     }

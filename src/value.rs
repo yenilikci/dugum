@@ -333,30 +333,6 @@ fn order_mixed(a: i64, b: f64) -> Ordering {
     }
 }
 
-/// Values as a key: equal when `DISTINCT` treats them as one.
-#[derive(Debug, Clone)]
-pub(crate) struct Key(pub(crate) Vec<Value>);
-
-impl Ord for Key {
-    fn cmp(&self, other: &Self) -> Ordering {
-        order_all(&self.0, &other.0)
-    }
-}
-
-impl PartialOrd for Key {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for Key {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Eq for Key {}
-
 /// Writes a value the way a query would.
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

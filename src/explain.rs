@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::ptr::from_ref;
 use std::sync::Arc;
 
-use crate::engine::{Engine, Row};
+use crate::engine::Engine;
 use crate::error::Result;
 use crate::matcher::{ByProperty, Route, is_stored};
 use crate::plan::{Mode, Pattern, Plan, Step};
@@ -104,7 +104,7 @@ impl Engine<'_> {
     }
 
     /// The steps of the plan as rows. After `PROFILE`, they have what the trace counted.
-    pub(crate) fn describe(&self, plan: &Plan) -> Result<Vec<Row>> {
+    pub(crate) fn describe(&self, plan: &Plan) -> Result<Vec<Vec<Value>>> {
         let mut lines = Vec::new();
         let mut total = 0;
         for (at, steps) in plan.parts.iter().enumerate() {

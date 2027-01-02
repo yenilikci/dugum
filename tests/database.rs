@@ -3129,6 +3129,16 @@ fn a_long_list_is_not_copied_for_each_row() {
         "WITH $list AS list UNWIND list AS x RETURN count(x)",
         "WITH $list AS list UNWIND list AS x WITH x WHERE x <> '' RETURN count(x)",
         "WITH $list AS list UNWIND list AS x WITH x ORDER BY x RETURN count(x)",
+        // Here something reads the list later.
+        "WITH $list AS list UNWIND list AS x WITH x, size(list) AS n RETURN count(x)",
+        "WITH $list AS list UNWIND list AS x WITH x, list WHERE list[0] <> x OR true RETURN count(x)",
+        "WITH $list AS list UNWIND list AS x WITH x, list ORDER BY x RETURN count(head(list))",
+        "WITH $list AS list UNWIND list AS x WITH DISTINCT x, list RETURN count(list)",
+        "WITH $list AS list UNWIND list AS x WITH list, count(x) AS n RETURN n",
+        "WITH $list AS list UNWIND list AS x WITH list, 1 AS one, count(x) AS n RETURN n",
+        "WITH $list AS list UNWIND list AS x RETURN count(list[1..3])",
+        "WITH $list AS list UNWIND list AS x WITH x, list
+         WHERE NOT EXISTS { MATCH (n) WHERE n.t = list[0] } RETURN count(x)",
         "UNWIND range(1, 40000) AS i WITH i WHERE 'item 0' IN $list RETURN count(i)",
         "UNWIND range(1, 40000) AS i WITH i WHERE $list[0] = 'item 0' RETURN count(i)",
         "UNWIND range(1, 40000) AS i WITH i WHERE $map.short = 1 RETURN count(i)",

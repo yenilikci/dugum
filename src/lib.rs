@@ -43,6 +43,7 @@ mod matcher;
 mod parser;
 mod plan;
 mod procedure;
+mod row;
 mod store;
 mod temporal;
 mod value;

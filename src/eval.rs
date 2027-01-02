@@ -3,10 +3,11 @@ use std::cmp::Ordering;
 use std::slice::from_ref;
 
 use crate::ast::{Operator, Quantifier};
-use crate::engine::{Engine, Row};
+use crate::engine::Engine;
 use crate::error::{Error, ErrorKind, Result, failed};
 use crate::functions::{not_a_map, number};
 use crate::plan::Expr;
+use crate::row::{Row, Slot};
 use crate::temporal;
 use crate::value::Value;
 
@@ -20,7 +21,7 @@ impl Engine<'_> {
         Ok(match expr {
             Expr::Constant(value) => value.clone(),
             Expr::Parameter(name) => self.parameter(name)?.clone(),
-            Expr::Slot(slot) => row[*slot].clone(),
+            Expr::Slot(slot) => Value::clone(&row[*slot]),
             Expr::List(items) => Value::List(self.eval_all(items, row)?),
             Expr::Map(entries) => self.map(entries, row)?,
             Expr::Property(inner, name) => match &**inner {
@@ -32,10 +33,9 @@ impl Engine<'_> {
                 self.index(&*self.look(inner, row)?, &index)?
             }
             Expr::Slice(list, from, to) => {
-                let list = self.eval(list, row)?;
                 let from = from.as_ref().map(|e| self.eval(e, row)).transpose()?;
                 let to = to.as_ref().map(|e| self.eval(e, row)).transpose()?;
-                slice(list, from, to)?
+                slice(&*self.look(list, row)?, from, to)?
             }
             Expr::HasLabels(inner, labels) => match self.eval(inner, row)? {
                 Value::Null => Value::Null,
@@ -100,7 +100,11 @@ impl Engine<'_> {
                 }
             }
             Expr::Call(function, arguments) => {
-                let value = function.call(self, &self.eval_all(arguments, row)?)?;
+                let value = if let [argument] = &arguments[..] {
+                    function.call(self, from_ref(&*self.look(argument, row)?))?
+                } else {
+                    function.call(self, &self.eval_all(arguments, row)?)?
+                };
                 self.graph.watch.check(&value)?;
                 value
             }
@@ -207,7 +211,7 @@ impl Engine<'_> {
                 }
                 match result {
                     Some(result) => self.eval(result, row).map(Some),
-                    None => Ok(row.last().cloned()),
+                    None => Ok(row.last().map(|slot| Value::clone(slot))),
                 }
             })?;
             if let Some(value) = value {
@@ -229,6 +233,41 @@ impl Engine<'_> {
             Expr::Parameter(name) => Cow::Borrowed(self.parameter(name)?),
             Expr::Slot(slot) => Cow::Borrowed(&row[*slot]),
             expr => Cow::Owned(self.eval(expr, row)?),
+        })
+    }
+
+    /// A new row of these values. Rows go on sharing what a variable has.
+    pub(crate) fn project(&self, exprs: &[Expr], row: &mut Row) -> Result<Row> {
+        if self.graph.watch.measures() {
+            return self.project_measured(exprs, row);
+        }
+        // Quicker than to collect them.
+        let mut slots = Vec::with_capacity(exprs.len());
+        for expr in exprs {
+            slots.push(self.slot(expr, row)?);
+        }
+        Ok(slots)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn project_measured(&self, exprs: &[Expr], row: &mut Row) -> Result<Row> {
+        let held = self.graph.watch.held();
+        let slots = exprs.iter().map(|expr| {
+            let slot = self.slot(expr, row)?;
+            self.graph.watch.hold_row(from_ref(&slot))?;
+            Ok(slot)
+        });
+        let slots = slots.collect();
+        self.graph.watch.release(held);
+        slots
+    }
+
+    #[inline]
+    fn slot(&self, expr: &Expr, row: &mut Row) -> Result<Slot> {
+        Ok(match expr {
+            Expr::Slot(slot) => row[*slot].clone(),
+            expr => self.eval(expr, row)?.into(),
         })
     }
 
@@ -270,7 +309,7 @@ impl Engine<'_> {
         row: &mut Row,
         run: impl FnOnce(&mut Row) -> Result<T>,
     ) -> Result<T> {
-        row.push(item);
+        row.push(item.into());
         let result = run(row);
         row.pop();
         result
@@ -467,11 +506,11 @@ fn contains(item: &Value, list: &Value) -> Result<Value> {
     })
 }
 
-fn slice(list: Value, from: Option<Value>, to: Option<Value>) -> Result<Value> {
-    let mut items = match list {
+fn slice(list: &Value, from: Option<Value>, to: Option<Value>) -> Result<Value> {
+    let items = match list {
         Value::List(items) => items,
         Value::Null => return Ok(Value::Null),
-        other => return Err(wrong_type("a list", &other)),
+        other => return Err(wrong_type("a list", other)),
     };
     let mut ends = [0, items.len()];
     for (end, value) in ends.iter_mut().zip([from, to]) {
@@ -490,9 +529,7 @@ fn slice(list: Value, from: Option<Value>, to: Option<Value>) -> Result<Value> {
         }
     }
     let [from, to] = ends;
-    items.truncate(to);
-    items.drain(..from.min(to));
-    Ok(Value::List(items))
+    Ok(Value::List(items[from.min(to)..to].to_vec()))
 }
 
 #[inline]

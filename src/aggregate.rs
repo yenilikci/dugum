@@ -7,7 +7,8 @@ use crate::eval::overflow;
 use crate::functions::number;
 use crate::limits::Watch;
 use crate::plan::{Aggregate, AggregateKind};
-use crate::value::{Key, Value};
+use crate::row::Key;
+use crate::value::Value;
 
 /// The running result of one aggregate in one group.
 pub(crate) struct Accumulator {
@@ -44,8 +45,8 @@ impl Seen {
         // A float can be equal to an integer.
         let integers = self.integers.drain();
         self.values
-            .extend(integers.map(|integer| Key(vec![Value::Integer(integer)])));
-        self.values.insert(Key(vec![value.clone()]))
+            .extend(integers.map(|integer| Key(vec![Value::Integer(integer).into()])));
+        self.values.insert(Key(vec![value.clone().into()]))
     }
 }
 

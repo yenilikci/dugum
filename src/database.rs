@@ -12,7 +12,7 @@ use std::thread;
 use redb::{CompactionMode, ReadableDatabase, WriteTransaction};
 
 use crate::ast::{IndexChange, Statement};
-use crate::engine::{Engine, Row, clock};
+use crate::engine::{Engine, clock};
 use crate::error::{Error, ErrorKind, QueryError, Result, failed, storage};
 use crate::lexer::{Spot, tokens};
 use crate::limits::{Bounds, Limits, Watch};
@@ -644,7 +644,7 @@ impl Transaction<'_> {
         plan: &Plan,
         parameters: &Parameters,
         bounds: Bounds<'_>,
-    ) -> Result<Vec<Row>> {
+    ) -> Result<Vec<Vec<Value>>> {
         let began = self.began;
         self.keep_open(|inner, kept| {
             let mut graph = Graph::write(inner, kept)?;

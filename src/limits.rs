@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, ErrorKind, Result, failed};
+use crate::row::Slot;
 use crate::value::Value;
 
 /// How many ticks pass between two looks at the clock. A look takes longer than most
@@ -144,7 +145,7 @@ impl<'a> Watch<'a> {
     #[inline]
     pub(crate) fn hold(&self, values: &[Value]) -> Result<()> {
         if self.measures() {
-            self.hold_all(values)
+            self.hold_size(values.iter().map(Value::size).sum())
         } else {
             Ok(())
         }
@@ -153,10 +154,19 @@ impl<'a> Watch<'a> {
     /// Apart from [`Self::hold`] for the same reason as [`Self::count`].
     #[cold]
     #[inline(never)]
-    fn hold_all(&self, values: &[Value]) -> Result<()> {
-        let size = values.iter().map(Value::size).sum();
+    fn hold_size(&self, size: usize) -> Result<()> {
         self.held.set(self.held.get().saturating_add(size));
         self.room(0)
+    }
+
+    /// The same for a whole row.
+    #[inline]
+    pub(crate) fn hold_row(&self, row: &[Slot]) -> Result<()> {
+        if self.measures() {
+            self.hold_size(row.iter().map(Slot::size).sum())
+        } else {
+            Ok(())
+        }
     }
 
     /// The opposite of [`Self::hold`], for values that are not the last ones it counted.
